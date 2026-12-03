@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.0] - 2026-12-03
+
+### Changed
+- `signetlib` takes `ed25519-dalek` 3 key types (breaking for library users)
+- Existing keys and licenses stay valid
+
+### Security
+- curve25519-dalek 5.1.0 (RUSTSEC-2026-0620)
+- lettre, url and pulldown-cmark updated for RustSec advisories
+
 ## [0.1.7] - 2026-10-24
 
 ### Changed
