@@ -14,8 +14,9 @@ use anyhow::{anyhow, bail, Context};
 use chrono::{TimeZone, Utc};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use serde::Serialize;
 
 use signetlib::claims::Claims;
@@ -174,7 +175,7 @@ fn cmd_keygen(product: &str, web: bool, force: bool) -> anyhow::Result<()> {
     }
 
     let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
+    UnwrapErr(SysRng).fill_bytes(&mut seed);
     let signing = SigningKey::from_bytes(&seed);
     let verifying = signing.verifying_key();
 

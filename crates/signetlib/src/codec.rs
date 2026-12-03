@@ -357,6 +357,62 @@ mod tests {
         assert_eq!(claims.customer, c.customer);
     }
 
+    const GOLDEN_SEED: [u8; 32] = [0x42; 32];
+    const GOLDEN_PUBLIC_HEX: &str =
+        "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+    const GOLDEN_BLOB: &str = "T1BMQgGiYWNYzaxhdgFqbGljZW5zZV9pZHggMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmZoY3VzdG9tZXJpQWNtZSBHbWJIZWVtYWlscmFkbWluQGFjbWUuZXhhbXBsZWR0aWVyaGJ1c2luZXNzZ3Byb2R1Y3RkYWNtZWlpc3N1ZWRfYXQaZVPxAGpleHBpcmVzX2F0GmtJ0gBoZmVhdHVyZXOCZG9yZ3Nkc2FtbGhtYXhfb3JncxgyaW1heF9zZWF0cwpkbm90ZWZnb2xkZW5hc1hA2ySaM1DgrE/24bQsgCSbul9aJdFJZyxSl8Ff/smZ4LvcxB/j0cjkq1sLuAe1y/FXXm8buXUsOubMFAgNgJ2JDQ==";
+
+    fn golden_claims() -> Claims {
+        Claims {
+            v: CLAIMS_VERSION,
+            license_id: "00112233445566778899aabbccddeeff".into(),
+            customer: "Acme GmbH".into(),
+            email: "admin@acme.example".into(),
+            tier: "business".into(),
+            product: "acme".into(),
+            issued_at: 1_700_000_000,
+            expires_at: Some(1_800_000_000),
+            features: vec!["orgs".into(), "saml".into()],
+            max_orgs: Some(50),
+            max_seats: Some(10),
+            note: "golden".into(),
+        }
+    }
+
+    #[test]
+    fn golden_blob_is_stable() {
+        let signer = SigningKey::from_bytes(&GOLDEN_SEED);
+        let blob = encode(&golden_claims(), &signer).unwrap();
+        assert_eq!(blob, GOLDEN_BLOB);
+
+        let public =
+            VerifyingKey::from_bytes(&hex::decode(GOLDEN_PUBLIC_HEX).unwrap().try_into().unwrap())
+                .unwrap();
+        let claims = decode_and_verify(GOLDEN_BLOB, &public).unwrap();
+        assert_eq!(claims.license_id, "00112233445566778899aabbccddeeff");
+    }
+
+    #[test]
+    fn golden_key_files_are_stable() {
+        let dir = std::env::temp_dir().join(format!("signetlib-golden-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let private_path = dir.join("private.bin");
+        let public_path = dir.join("public.bin");
+        std::fs::write(&private_path, GOLDEN_SEED).unwrap();
+        std::fs::write(&public_path, hex::decode(GOLDEN_PUBLIC_HEX).unwrap()).unwrap();
+
+        let signing = load_signing_key(&private_path).unwrap();
+        let verifying = load_verifying_key(&public_path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(signing.to_bytes(), GOLDEN_SEED);
+        assert_eq!(
+            hex::encode(signing.verifying_key().to_bytes()),
+            GOLDEN_PUBLIC_HEX
+        );
+        assert_eq!(verifying, signing.verifying_key());
+    }
+
     #[test]
     fn full_roundtrip_all_fields() {
         let signer = SigningKey::from_bytes(&[9u8; 32]);

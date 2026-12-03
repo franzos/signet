@@ -1,6 +1,7 @@
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 
 use crate::claims::{Claims, CLAIMS_VERSION};
 use crate::codec;
@@ -50,7 +51,7 @@ pub fn issue(
 
 fn random_license_id() -> String {
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

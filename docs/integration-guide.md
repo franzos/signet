@@ -10,12 +10,12 @@ The key is the real gate. Because each product signs with a distinct key, a lice
 
 ## Adding signetlib
 
-Depend on `signetlib` and `ed25519-dalek` v2 (you construct the verifying key with the latter):
+Depend on `signetlib` and `ed25519-dalek` v3 (you construct the verifying key with the latter):
 
 ```toml
 [dependencies]
 signetlib = { git = "https://github.com/franzos/signet" }  # or a path / published version
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 ```
 
 If you'd rather not take the dependency, the wire format is small enough to reimplement (see the end of this guide), but `signetlib` is the supported path.
