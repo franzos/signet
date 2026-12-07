@@ -24,7 +24,7 @@ Generate a keypair for a product:
     signet-issuer keygen --product acme --force      # overwrite existing keys
 
 - `--product` is required.
-- `--web` writes the revocable web keypair instead of the root pair.
+- `--web` writes the shop's web keypair (`web-private.der`, `web-public.der`) instead of the root pair.
 - `--force` is required to overwrite; without it, keygen refuses to clobber existing keys. Private keys are written `0600`.
 
 The private key is an 83-byte PKCS#8 DER file (`private.der`, `web-private.der`) holding the ML-DSA-65 seed and the Ed25519 private key; the public key is a 2005-byte SubjectPublicKeyInfo DER file (`public.der`, `web-public.der`). Both carry the OID `1.3.6.1.5.5.7.6.48`. v1 key files (`private.bin`, `public.bin` and their `web-` versions, raw 32-byte Ed25519) have different names, so keygen leaves them alone; keep them until the v1 licenses are gone, since `allowlist` needs `private.bin` and applications embed the v1 public keys during the move.
@@ -207,7 +207,7 @@ Lists the account's paid Checkout Sessions created since midnight UTC of that da
 
     signet-shop reissue
 
-Re-signs every unrevoked v1 license in the database as v2 with its category's web key, keeping the claim bytes as they are. Each stored v1 blob must first pass an Ed25519 check against the category's v1 web key, `<KEYS_DIR>/<category>/web-public.bin`, so that file has to be in the keys directory next to `web-private.der`; a row that fails the check, or whose category has no `web-public.bin`, is never signed. The v1 blob moves to the `legacy_blob` column (added by migration `0004_legacy_blob.sql`, which the first `serve`, `reissue` or `allowlist` against the database applies), and the success page and download serve the v2 blob from then on. After that migration an older `signet-shop` binary no longer starts against the database, since it finds a migration it doesn't know. Revoked licenses stay v1, and a license whose category is no longer in the catalog is skipped and counted. Every row that isn't re-signed is listed with its session, license id and reason, for example `Not re-signed: session cs_live_a1b2, licence 9f3c...: decode license blob: license signature did not verify`, the run carries on with the remaining rows, and the command exits non-zero at the end. It sends no mail; running it twice is harmless.
+Re-signs every unrevoked v1 license in the database as v2 with its category's web key, keeping the claim bytes as they are. Each stored v1 blob must first pass an Ed25519 check against the category's v1 web key, `<KEYS_DIR>/<category>/web-public.bin`, so that file has to be in the keys directory next to `web-private.der`; a row that fails the check, or whose category has no `web-public.bin`, is never signed. The v1 blob moves to the `legacy_blob` column (added by migration `0004_legacy_blob.sql`, which the first `signet-shop` command of this version against the database applies), and the success page and download serve the v2 blob from then on. After that migration an older `signet-shop` binary no longer starts against the database, since it finds a migration it doesn't know. Revoked licenses stay v1, and a license whose category is no longer in the catalog is skipped and counted. Every row that isn't re-signed is listed with its session, license id and reason, for example `Not re-signed: session cs_live_a1b2, licence 9f3c...: decode license blob: license signature did not verify`, the run carries on with the remaining rows, and the command exits non-zero at the end. It sends no mail; running it twice is harmless.
 
     signet-shop allowlist <category>
 
@@ -268,9 +268,9 @@ If you want buyers emailed their license (and yourself notified of sales), add a
 A v1 license carries only an Ed25519 signature, which anyone who can forge Ed25519 from the public key can fake. v2 adds ML-DSA-65 next to it. Applications in the field don't learn about v2 on their own: a release built before v2 rejects v2 blobs by its exact version check, and keeps accepting a forged Ed25519 signature until the customer installs a newer release. So the order matters:
 
 1. Generate the composite keys: `signet-issuer keygen --product <p>` and `--web`. The v1 `.bin` files stay where they are.
-2. Build the v1 allowlist: `signet-issuer allowlist --product <p>` for the ledger and `signet-shop allowlist <p>` for shop sales, concatenated into one file. Check it with `signet-issuer verify --v1-allowlist`.
+2. Build the v1 allowlist: `signet-issuer allowlist --product <p>` for the ledger and `signet-shop allowlist <p>` for shop sales, concatenated into one file. Check it with `signet-issuer verify --v1-allowlist`. `signet-shop allowlist` applies migration `0004` to the database it reads, after which the older shop binary won't start against it, so point it at a copy of the database file if the older shop has to keep running until step 4.
 3. Ship an application release that trusts the v2 public keys, plus the v1 public keys and the allowlist (see the [integration guide](./integration-guide.md#accepting-v1-licenses)). From this release on, a v1 blob that isn't on the list is rejected.
-4. Mount the `web-private.der` keys, with the v1 `web-public.bin` beside them for `signet-shop reissue`, and restart the shop: new sales are v2.
+4. Mount the `web-private.der` keys, with the v1 `web-public.bin` beside them for `signet-shop reissue`, and restart the shop on this version: new sales are v2.
 5. Re-issue: `signet-issuer reissue --product <p>` and send each customer the new blob; `signet-shop reissue` switches what the success page and download serve.
 6. Once customers run the new release and have their v2 blobs, ship a release without the v1 keys and allowlist.
 

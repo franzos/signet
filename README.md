@@ -46,7 +46,7 @@ Full documentation is published at **<https://franzos.github.io/signet/>**: the 
 
 The public half is what you ship in the app; the private half signs licenses and never leaves your keychain.
 
-If you run the shop, generate a second, revocable keypair for it:
+If you run the shop, generate a second keypair for it:
 
     signet-issuer keygen --product acme --web
     # copy keys/acme/web-public.der into your app alongside public.der
@@ -77,7 +77,7 @@ Licenses signed before the ML-DSA-65 + Ed25519 format are v1 blobs with a bare E
     signet-issuer allowlist --product acme > v1-allowlist.txt   # SHA-256 of every v1 blob in the ledger
     signet-issuer reissue --product acme > reissued.tsv         # v2 blob per v1 license, same claims
 
-`allowlist` rebuilds each v1 blob from its ledger row with the v1 `private.bin` (Ed25519 and the claims encoding are deterministic) and prints `<sha256>  <license_id>` per license. `reissue` signs the same claims again as v2, keeping `license_id`, `issued_at` and `expires_at`, appends a v2 ledger row, and prints `<license_id>\t<email>\t<blob>` so you can send each customer their new key. The [operator guide](docs/operator-guide.md#moving-to-v2-licenses) has the rollout order.
+`allowlist` rebuilds each v1 blob from its ledger row with the v1 `private.bin` (Ed25519 and the claims encoding are deterministic) and prints `<sha256>  <license_id>` per license. `reissue` signs the same claims again as v2, keeping `license_id`, `issued_at` and `expires_at`, prints `<license_id>\t<email>\t<blob>` so you can send each customer their new key, and then appends a v2 ledger row. The [operator guide](docs/operator-guide.md#moving-to-v2-licenses) has the rollout order.
 
 ### Keys and ledger layout
 
@@ -127,7 +127,7 @@ A paid session that fails a check (amount, currency or mode mismatch, unknown SK
     signet-shop dismiss <id>                  # close any open hold without issuing a license
     signet-shop reconcile --since YYYY-MM-DD  # fulfil paid sessions a missed webhook left behind
 
-Two more move shop-sold v1 licenses to v2: `signet-shop reissue` re-signs every unrevoked v1 license in the database with its category's web key, so the success page and download serve the v2 blob from then on, and `signet-shop allowlist <category>` prints the v1 allowlist for that category's unrevoked licenses (the v1 blob is kept in the `legacy_blob` column, so this works before and after `reissue`).
+Two more move shop-sold v1 licenses to v2: `signet-shop reissue` re-signs every unrevoked v1 license in the database with its category's web key, once its v1 signature verifies against the `web-public.bin` beside `web-private.der`, so the success page and download serve the v2 blob from then on, and `signet-shop allowlist <category>` prints the v1 allowlist for that category's unrevoked licenses (the v1 blob is kept in the `legacy_blob` column, so this works before and after `reissue`).
 
 See [docs/operator-guide.md](docs/operator-guide.md) for the webhook endpoint setup (pinned API version, events) and restricted-key permissions.
 
@@ -175,7 +175,7 @@ Rust stable, standard Cargo:
     cargo build --release            # both binaries
     cargo test --workspace
 
-The shop links a bundled SQLite (needs a C toolchain) and talks to Stripe over rustls (no OpenSSL, no libpq).
+The shop links a bundled SQLite and aws-lc-rs (both need a C toolchain) and talks to Stripe over rustls (no OpenSSL, no libpq).
 
 ## License
 

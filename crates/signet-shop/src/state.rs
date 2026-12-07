@@ -104,7 +104,7 @@ impl AppState {
     }
 }
 
-/// Load `keys/<category>/web-private.der` (the revocable web signing key, never
+/// Load `keys/<category>/web-private.der` (the web signing key, never
 /// the offline root `private.der`) for every category referenced by the
 /// catalog. Fails fast at startup if a key is missing or malformed.
 pub fn load_signing_keys(cfg: &AppConfig, catalog: &Catalog) -> Result<HashMap<String, IssuerKey>> {

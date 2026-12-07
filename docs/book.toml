@@ -2,7 +2,7 @@
 # files not listed in SUMMARY.md are never published.
 [book]
 title = "Signet"
-description = "Sell software licenses without a licensing service: Ed25519-signed, offline-verifiable license keys and a single-binary Stripe shop."
+description = "Sell software licenses without a licensing service: ML-DSA-65 + Ed25519 signed, offline-verifiable license keys and a single-binary Stripe shop."
 authors = ["Franz Geffke"]
 language = "en"
 src = "."

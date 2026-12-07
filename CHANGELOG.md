@@ -4,8 +4,9 @@
 
 ### Added
 - v2 licenses signed with ML-DSA-65 + Ed25519 (RFC 10073); both signatures must verify
-- `signetlib`: `Verifier`, `TrustedKey`, `IssuerKey`; no `ed25519-dalek` types in the API
+- `signetlib`: `Verifier`, `TrustedKey`, `IssuerKey`, `LegacyV1`; no `ed25519-dalek` types in the API
 - `signet-issuer reissue` and `allowlist`; `signet-shop reissue` and `allowlist`
+- `signet-issuer verify --v1-allowlist` and `--legacy-key` for v1 blobs
 
 ### Changed
 - Key files are DER (`private.der`, `public.der`, `web-private.der`, `web-public.der`); `keygen` writes these
