@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- v2 licenses signed with ML-DSA-65 + Ed25519 (RFC 10073); both signatures must verify
+- `signetlib`: `Verifier`, `TrustedKey`, `IssuerKey`; no `ed25519-dalek` types in the API
+- `signet-issuer reissue` and `allowlist`; `signet-shop reissue` and `allowlist`
+
+### Changed
+- Key files are DER (`private.der`, `public.der`, `web-private.der`, `web-public.der`); `keygen` writes these
+- The shop signs with `web-private.der`
+- v1 (Ed25519) licenses verify only when listed in an embedded allowlist
+- `decode_and_verify` and `decode_and_verify_any` removed (breaking for library users)
+- Shop database migration `0004`; older shop binaries no longer start against a migrated database
+
+### Security
+- Shop outbound TLS uses aws-lc-rs with post-quantum key exchange preferred
+- polymail 0.1.8
+
 ## [0.2.0] - 2026-12-03
 
 ### Changed
