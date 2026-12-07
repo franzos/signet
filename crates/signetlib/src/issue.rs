@@ -1,10 +1,10 @@
-use ed25519_dalek::SigningKey;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rand::Rng;
 
 use crate::claims::{Claims, CLAIMS_VERSION};
 use crate::codec;
+use crate::keys::IssuerKey;
 
 /// Everything a caller supplies to mint a license. `now_unix` and the random
 /// `license_id` are stamped inside `issue()` so the CLI and the shop cannot
@@ -29,7 +29,7 @@ pub struct Issued {
 pub fn issue(
     params: IssueParams,
     now_unix: i64,
-    signing_key: &SigningKey,
+    signing_key: &IssuerKey,
 ) -> Result<Issued, codec::Error> {
     let claims = Claims {
         v: CLAIMS_VERSION,
@@ -58,15 +58,10 @@ fn random_license_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
-
-    fn test_key() -> SigningKey {
-        SigningKey::from_bytes(&[7u8; 32])
-    }
 
     #[test]
     fn issue_roundtrips_and_stamps_metadata() {
-        let key = test_key();
+        let key = IssuerKey::generate().unwrap();
         let params = IssueParams {
             product: "acme".into(),
             customer: "Acme GmbH".into(),
@@ -81,7 +76,9 @@ mod tests {
         let issued = issue(params, 1_700_000_000, &key).unwrap();
 
         // Wire format verifies against the matching public key.
-        let verified = crate::codec::decode_and_verify(&issued.blob, &key.verifying_key()).unwrap();
+        let verified = crate::Verifier::new(vec![key.trusted_key().clone()])
+            .verify(&issued.blob)
+            .unwrap();
         assert_eq!(verified.product, "acme");
         assert_eq!(verified.issued_at, 1_700_000_000);
         assert_eq!(verified.expires_at, Some(1_800_000_000));

@@ -16,7 +16,7 @@ pub enum Term {
 }
 
 /// A product line (e.g. Acme, Globex). Its `id` selects the web signing key
-/// (`keys/<id>/web-private.bin`) and is stamped into the license as the
+/// (`keys/<id>/web-private.der`) and is stamped into the license as the
 /// `product` claim; SKUs reference it via their `category` field.
 #[derive(Debug, Clone)]
 pub struct Category {

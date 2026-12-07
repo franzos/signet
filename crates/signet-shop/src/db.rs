@@ -328,6 +328,51 @@ async fn revoke(conn: &mut SqliteConnection, session_id: &str, reason: &str) -> 
     Ok(done)
 }
 
+/// A licence's identity and blobs, for the v1 reissue and allowlist.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LicenceBlob {
+    pub stripe_session_id: String,
+    pub license_id: String,
+    pub product: String,
+    pub blob: String,
+    pub legacy_blob: Option<String>,
+}
+
+/// Unrevoked licences, optionally of one product, oldest first.
+pub async fn live_blobs(pool: &SqlitePool, product: Option<&str>) -> Result<Vec<LicenceBlob>> {
+    let rows = sqlx::query_as::<_, LicenceBlob>(
+        "SELECT stripe_session_id, license_id, product, blob, legacy_blob FROM licenses
+         WHERE revoked_at IS NULL AND (?1 IS NULL OR product = ?1) ORDER BY id",
+    )
+    .bind(product)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Replace a licence's blob, keeping the one it replaces as `legacy_blob`.
+/// Returns `false`, changing nothing, when the stored blob is no longer `old`
+/// or the licence has been revoked.
+pub async fn replace_blob(
+    pool: &SqlitePool,
+    session_id: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE licenses SET legacy_blob = blob, blob = ?
+         WHERE stripe_session_id = ? AND blob = ? AND legacy_blob IS NULL AND revoked_at IS NULL",
+    )
+    .bind(new)
+    .bind(session_id)
+    .bind(old)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(done)
+}
+
 pub async fn list_revoked(pool: &SqlitePool) -> Result<Vec<StoredLicense>> {
     let rows = sqlx::query_as::<_, StoredLicense>(&format!(
         "SELECT {LICENSE_COLUMNS} FROM licenses WHERE revoked_at IS NOT NULL ORDER BY revoked_at, id"

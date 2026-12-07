@@ -1,10 +1,14 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use signetlib::claims::LEGACY_BLOB_VERSION;
+use signetlib::{codec, IssuerKey};
 use sqlx::SqlitePool;
 use stripe_edge::SessionInfo;
 
+use crate::catalog::Catalog;
 use crate::config::AppConfig;
 use crate::db::{self, StoredLicense};
 use crate::fulfill::{self, FulfillOutcome, Payment};
@@ -14,6 +18,7 @@ use crate::state::AppState;
 const RELEASE_USAGE: &str = "usage: signet-shop release <session_id>";
 const DISMISS_USAGE: &str = "usage: signet-shop dismiss <id>";
 const RECONCILE_USAGE: &str = "usage: signet-shop reconcile --since YYYY-MM-DD";
+const ALLOWLIST_USAGE: &str = "usage: signet-shop allowlist <category>";
 
 /// `signet-shop holds [--all]`. Reads the database only; no Stripe connection.
 pub async fn holds(flag: Option<&str>) -> Result<()> {
@@ -206,6 +211,120 @@ pub async fn reconcile(flag: Option<&str>, date: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `signet-shop reissue`. Loads the catalog and web keys; no Stripe connection.
+pub async fn reissue() -> Result<()> {
+    let cfg = AppConfig::from_env()?;
+    let catalog = crate::catalog::load(&crate::catalog::default_path())?;
+    let signing = crate::state::load_signing_keys(&cfg, &catalog)?;
+    let legacy = load_legacy_web_keys(&cfg, &catalog)?;
+    let pool = db::connect(&cfg.database_url).await?;
+    let done = reissue_v1(&pool, &signing, &legacy).await?;
+    println!("Re-signed {} v1 licence(s) as v2", done.resigned);
+    if done.skipped > 0 {
+        println!(
+            "Skipped {}: their category is not in the catalog",
+            done.skipped
+        );
+    }
+    for failure in &done.failed {
+        println!("Not re-signed: {failure}");
+    }
+    if !done.failed.is_empty() {
+        bail!("{} v1 licence(s) not re-signed", done.failed.len());
+    }
+    Ok(())
+}
+
+/// The v1 web public key (`<KEYS_DIR>/<category>/web-public.bin`) of every
+/// catalog category that has one.
+fn load_legacy_web_keys(cfg: &AppConfig, catalog: &Catalog) -> Result<HashMap<String, [u8; 32]>> {
+    let mut map = HashMap::new();
+    for category in catalog.category_ids() {
+        let path = cfg.keys_dir.join(category).join("web-public.bin");
+        if path.exists() {
+            map.insert(category.to_string(), codec::read_legacy_key(&path)?);
+        }
+    }
+    Ok(map)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reissued {
+    pub resigned: usize,
+    /// Rows whose category has no web key.
+    pub skipped: usize,
+    /// One line per row left as it was: session, licence id and reason.
+    pub failed: Vec<String>,
+}
+
+/// Re-signs every unrevoked v1 licence with its category's web key once its
+/// Ed25519 signature verifies against the category's v1 web key, keeping the
+/// v1 blob in `legacy_blob`.
+pub(crate) async fn reissue_v1(
+    pool: &SqlitePool,
+    signing: &HashMap<String, IssuerKey>,
+    legacy: &HashMap<String, [u8; 32]>,
+) -> Result<Reissued> {
+    let mut done = Reissued::default();
+    for row in db::live_blobs(pool, None).await? {
+        if codec::blob_version(&row.blob).ok() != Some(LEGACY_BLOB_VERSION) {
+            continue;
+        }
+        let Some(key) = signing.get(&row.product) else {
+            done.skipped += 1;
+            continue;
+        };
+        let fail = |reason: String| {
+            format!(
+                "session {}, licence {}: {reason}",
+                row.stripe_session_id, row.license_id
+            )
+        };
+        let Some(legacy_key) = legacy.get(&row.product) else {
+            done.failed.push(fail(format!(
+                "no v1 web key {}/web-public.bin to check it against",
+                row.product
+            )));
+            continue;
+        };
+        let blob = match codec::reissue_v1(&row.blob, legacy_key, key) {
+            Ok(blob) => blob,
+            Err(e) => {
+                done.failed
+                    .push(fail(format!("{:#}", anyhow::Error::from(e))));
+                continue;
+            }
+        };
+        if db::replace_blob(pool, &row.stripe_session_id, &row.blob, &blob).await? {
+            done.resigned += 1;
+        } else {
+            done.failed
+                .push(fail("changed or revoked during the run".into()));
+        }
+    }
+    Ok(done)
+}
+
+/// `signet-shop allowlist <category>`. Reads the database only; no Stripe connection.
+pub async fn allowlist(category: Option<&str>) -> Result<()> {
+    let category = category.ok_or_else(|| anyhow!(ALLOWLIST_USAGE))?;
+    let pool = db::connect(&AppConfig::from_env()?.database_url).await?;
+    print!("{}", allowlist_report(&pool, category).await?);
+    Ok(())
+}
+
+/// The v1 allowlist lines for a category's unrevoked licences, re-signed or not.
+async fn allowlist_report(pool: &SqlitePool, category: &str) -> Result<String> {
+    let mut out = String::new();
+    for row in db::live_blobs(pool, Some(category)).await? {
+        let v1 = row.legacy_blob.as_deref().unwrap_or(&row.blob);
+        if let Ok(hash) = codec::v1_blob_hash(v1) {
+            writeln!(out, "{}", codec::allowlist_line(&hash, &row.license_id))?;
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Tally {
     fulfilled: usize,
@@ -238,7 +357,7 @@ async fn reconcile_sessions(state: &AppState, sessions: &[SessionInfo]) -> Tally
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fulfill::tests::{paid_session, stubbed_state, test_state};
 
@@ -450,6 +569,219 @@ mod tests {
             "Open holds: 2\n     3h  open      cs_h  missing_sku\n\
              \x20    3h  open      charge:ch_x  lookup_failed:permanent\nDead mail: 0\n\
              Revoked licences: 1\n  2023-11-14 22:13 UTC  cs_r  refund:ch_1\n"
+        );
+    }
+
+    /// A v1 blob for product `acme` from the Ed25519-only issuer, and its allowlist hash.
+    pub(crate) const V1_BLOB: &str = "T1BMQgGiYWNYzaxhdgFqbGljZW5zZV9pZHggMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmZoY3VzdG9tZXJpQWNtZSBHbWJIZWVtYWlscmFkbWluQGFjbWUuZXhhbXBsZWR0aWVyaGJ1c2luZXNzZ3Byb2R1Y3RkYWNtZWlpc3N1ZWRfYXQaZVPxAGpleHBpcmVzX2F0GmtJ0gBoZmVhdHVyZXOCZG9yZ3Nkc2FtbGhtYXhfb3JncxgyaW1heF9zZWF0cwpkbm90ZWZnb2xkZW5hc1hA2ySaM1DgrE/24bQsgCSbul9aJdFJZyxSl8Ff/smZ4LvcxB/j0cjkq1sLuAe1y/FXXm8buXUsOubMFAgNgJ2JDQ==";
+    const V1_HASH: &str = "32ff5cf62bb978d35edde1a97c09caee3160c5adf7a8466b04bdf41b8120c0b4";
+
+    /// The v1 web key `V1_BLOB` verifies against, as `web-public.bin` would hold it.
+    pub(crate) fn v1_web_keys() -> HashMap<String, [u8; 32]> {
+        let hex = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+        let key: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        HashMap::from([("acme".to_string(), key.try_into().unwrap())])
+    }
+
+    /// `V1_BLOB` with one signature character changed: the right shape, a junk signature.
+    fn forged_v1() -> String {
+        let mut chars: Vec<char> = V1_BLOB.chars().collect();
+        let at = chars.len() - 30;
+        chars[at] = if chars[at] == 'A' { 'B' } else { 'A' };
+        chars.into_iter().collect()
+    }
+
+    /// Stores `V1_BLOB` as the licence for `session`.
+    pub(crate) async fn insert_v1(pool: &SqlitePool, session: &str, license_id: &str) {
+        insert_blob(pool, session, license_id, V1_BLOB).await;
+    }
+
+    async fn insert_blob(pool: &SqlitePool, session: &str, license_id: &str, blob: &str) {
+        let rec = StoredLicense {
+            stripe_session_id: session.into(),
+            license_id: license_id.into(),
+            product: "acme".into(),
+            sku: SKU.into(),
+            customer: "Acme GmbH".into(),
+            email: "admin@acme.example".into(),
+            blob: blob.into(),
+            issued_at: 1_700_000_000,
+            amount_total: None,
+            amount_subtotal: None,
+            amount_tax: None,
+            currency: None,
+            country: None,
+            vat_id: None,
+            tax_exemption: None,
+            revoked_at: None,
+            revoked_reason: None,
+        };
+        db::insert_or_get(pool, &rec, &[]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reissue_resigns_live_v1_licences_once_and_keeps_them_allowlisted() {
+        let state = test_state().await;
+        insert_v1(&state.db, "cs_v1", "lic_v1").await;
+        insert_v1(&state.db, "cs_v1_revoked", "lic_v1_revoked").await;
+        db::insert_hold(&state.db, "cs_v1_revoked", "refund:ch_1", None)
+            .await
+            .unwrap();
+        fulfill::fulfill_paid_session(&state, &paid_session("cs_v2", SKU))
+            .await
+            .unwrap();
+        let v2_before = db::get_by_session(&state.db, "cs_v2")
+            .await
+            .unwrap()
+            .unwrap()
+            .blob;
+
+        let expected = format!("{V1_HASH}  lic_v1\n");
+        assert_eq!(allowlist_report(&state.db, "acme").await.unwrap(), expected);
+
+        let legacy = v1_web_keys();
+        let done = reissue_v1(&state.db, &state.signing, &legacy)
+            .await
+            .unwrap();
+        assert_eq!(
+            done,
+            Reissued {
+                resigned: 1,
+                ..Reissued::default()
+            }
+        );
+        let stored = db::get_by_session(&state.db, "cs_v1")
+            .await
+            .unwrap()
+            .unwrap();
+        let verifier = signetlib::Verifier::new(vec![state.signing["acme"].trusted_key().clone()]);
+        let claims = verifier.verify(&stored.blob).unwrap();
+        assert_eq!(claims.license_id, "00112233445566778899aabbccddeeff");
+        assert_eq!(claims.expires_at, Some(1_800_000_000));
+        let row = db::live_blobs(&state.db, Some("acme"))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.stripe_session_id == "cs_v1")
+            .unwrap();
+        assert_eq!(row.legacy_blob.as_deref(), Some(V1_BLOB));
+
+        let revoked = db::list_revoked(&state.db).await.unwrap();
+        assert_eq!(revoked[0].blob, V1_BLOB);
+        let v2_after = db::get_by_session(&state.db, "cs_v2")
+            .await
+            .unwrap()
+            .unwrap()
+            .blob;
+        assert_eq!(v2_after, v2_before);
+
+        assert_eq!(allowlist_report(&state.db, "acme").await.unwrap(), expected);
+        assert_eq!(allowlist_report(&state.db, "globex").await.unwrap(), "");
+        assert_eq!(
+            reissue_v1(&state.db, &state.signing, &legacy)
+                .await
+                .unwrap(),
+            Reissued::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn reissue_never_signs_a_forged_row_and_carries_on() {
+        let state = test_state().await;
+        insert_blob(&state.db, "cs_forged", "lic_forged", &forged_v1()).await;
+        insert_v1(&state.db, "cs_v1", "lic_v1").await;
+
+        let done = reissue_v1(&state.db, &state.signing, &v1_web_keys())
+            .await
+            .unwrap();
+        assert_eq!(done.resigned, 1);
+        assert_eq!(
+            done.failed,
+            ["session cs_forged, licence lic_forged: decode license blob: license signature did not verify"]
+        );
+        let forged = db::get_by_session(&state.db, "cs_forged")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(forged.blob, forged_v1());
+        assert_eq!(
+            codec::blob_version(
+                &db::get_by_session(&state.db, "cs_v1")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .blob
+            )
+            .unwrap(),
+            signetlib::claims::BLOB_VERSION
+        );
+
+        let again = reissue_v1(&state.db, &state.signing, &v1_web_keys())
+            .await
+            .unwrap();
+        assert_eq!((again.resigned, again.failed.len()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn reissue_without_a_v1_web_key_signs_nothing() {
+        let state = test_state().await;
+        insert_v1(&state.db, "cs_v1", "lic_v1").await;
+        let done = reissue_v1(&state.db, &state.signing, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            done.failed,
+            ["session cs_v1, licence lic_v1: no v1 web key acme/web-public.bin to check it against"]
+        );
+        assert_eq!(
+            db::get_by_session(&state.db, "cs_v1")
+                .await
+                .unwrap()
+                .unwrap()
+                .blob,
+            V1_BLOB
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_blob_leaves_a_revoked_licence_alone() {
+        let state = test_state().await;
+        insert_v1(&state.db, "cs_v1", "lic_v1").await;
+        db::insert_hold(&state.db, "cs_v1", "refund:ch_1", None)
+            .await
+            .unwrap();
+        assert!(!db::replace_blob(&state.db, "cs_v1", V1_BLOB, "v2-blob")
+            .await
+            .unwrap());
+        let revoked = db::list_revoked(&state.db).await.unwrap();
+        assert_eq!(revoked[0].blob, V1_BLOB);
+    }
+
+    #[tokio::test]
+    async fn reissue_skips_a_category_without_a_key() {
+        let mut state = test_state().await;
+        insert_v1(&state.db, "cs_v1", "lic_v1").await;
+        let mut signing = (*state.signing).clone();
+        signing.remove("acme");
+        state.signing = std::sync::Arc::new(signing);
+        assert_eq!(
+            reissue_v1(&state.db, &state.signing, &v1_web_keys())
+                .await
+                .unwrap(),
+            Reissued {
+                skipped: 1,
+                ..Reissued::default()
+            }
+        );
+        assert_eq!(
+            db::get_by_session(&state.db, "cs_v1")
+                .await
+                .unwrap()
+                .unwrap()
+                .blob,
+            V1_BLOB
         );
     }
 

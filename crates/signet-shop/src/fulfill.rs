@@ -295,14 +295,12 @@ term = "365d"
         };
         // Distinct per-product signing keys, so a product mix-up is detectable.
         let mut signing = std::collections::HashMap::new();
-        signing.insert(
-            "acme".to_string(),
-            ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]),
-        );
-        signing.insert(
-            "globex".to_string(),
-            ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]),
-        );
+        for product in ["acme", "globex"] {
+            signing.insert(
+                product.to_string(),
+                signetlib::IssuerKey::generate().unwrap(),
+            );
+        }
         AppState {
             cfg: std::sync::Arc::new(cfg),
             catalog: std::sync::Arc::new(catalog),
@@ -710,11 +708,10 @@ seller_vat_id = "PT999999990"
     /// that product's key and does NOT verify against the other product's key.
     #[tokio::test]
     async fn licenses_are_signed_per_product_and_do_not_cross_verify() {
-        use signetlib::codec::decode_and_verify;
-
         let state = test_state().await;
-        let acme_key = state.signing.get("acme").unwrap().verifying_key();
-        let globex_key = state.signing.get("globex").unwrap().verifying_key();
+        let verifier =
+            |p: &str| signetlib::Verifier::new(vec![state.signing[p].trusted_key().clone()]);
+        let (acme, globex) = (verifier("acme"), verifier("globex"));
 
         let ready = |o| match o {
             FulfillOutcome::Ready { licence: r, .. } => r,
@@ -735,14 +732,14 @@ seller_vat_id = "PT999999990"
         assert_eq!(s.product, "globex");
 
         // Each blob verifies against its own product key only.
-        assert!(decode_and_verify(&f.blob, &acme_key).is_ok());
+        assert!(acme.verify(&f.blob).is_ok());
         assert!(
-            decode_and_verify(&f.blob, &globex_key).is_err(),
+            globex.verify(&f.blob).is_err(),
             "acme license must not verify with globex key"
         );
-        assert!(decode_and_verify(&s.blob, &globex_key).is_ok());
+        assert!(globex.verify(&s.blob).is_ok());
         assert!(
-            decode_and_verify(&s.blob, &acme_key).is_err(),
+            acme.verify(&s.blob).is_err(),
             "globex license must not verify with acme key"
         );
     }

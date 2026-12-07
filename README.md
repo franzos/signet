@@ -3,7 +3,7 @@
 
   # Signet
 
-  **Sell software licenses without a licensing service.** Sign offline-verifiable license keys with Ed25519, and run a single-binary web shop that sells them through Stripe Checkout. Your apps ship only the public key and verify locally; nothing phones home.
+  **Sell software licenses without a licensing service.** Sign offline-verifiable license keys with a hybrid ML-DSA-65 + Ed25519 signature, and run a single-binary web shop that sells them through Stripe Checkout. Your apps ship only the public key and verify locally; nothing phones home.
 
   [![CI](https://github.com/franzos/signet/actions/workflows/ci.yml/badge.svg)](https://github.com/franzos/signet/actions/workflows/ci.yml)
   [![Release](https://github.com/franzos/signet/actions/workflows/release.yml/badge.svg)](https://github.com/franzos/signet/actions/workflows/release.yml)
@@ -14,7 +14,7 @@
 
 I wrote Signet to sell licenses for my own self-hosted apps, then realized the machinery is generic: it doesn't know or care what your product is. A license is a small signed blob carrying who bought it, which product line, which features, and when it expires. The app that consumes it needs a few lines to verify a signature. That's the whole idea, and it turns out that's most of what a small software business needs.
 
-There's no license server to run, no runtime dependency, no per-check network call. You keep a signing key offline, your app bakes in the matching public key, and verification is a local Ed25519 check. If you want to sell the licenses too, the shop is a single binary you point at Stripe.
+There's no license server to run, no runtime dependency, no per-check network call. You keep a signing key offline, your app bakes in the matching public key, and verification is a local signature check. If you want to sell the licenses too, the shop is a single binary you point at Stripe.
 
 <p align="center">
   <img src="docs/screenshots/01-storefront.png" alt="Storefront listing product lines and plans" width="48%">
@@ -27,7 +27,7 @@ A Cargo workspace with three crates:
 
 | Crate | What it is |
 | --- | --- |
-| `signetlib` | The shared library: license claims, Ed25519 signing, and the wire format. Depend on it (or copy the decoder into your app) to check licenses. |
+| `signetlib` | The shared library: license claims, ML-DSA-65 + Ed25519 composite signing, and the wire format. Depend on it (or copy the decoder into your app) to check licenses. |
 | `signet-issuer` | An offline CLI: generate per-product keypairs, issue license blobs, verify/inspect them. Runs on an air-gapped box if you like. |
 | `signet-shop` | A single-binary web shop: a storefront, Stripe Checkout, and idempotent license fulfillment, all configured from files. |
 
@@ -42,16 +42,16 @@ Full documentation is published at **<https://franzos.github.io/signet/>**: the 
 ### Onboarding a product
 
     signet-issuer keygen --product acme
-    # copy keys/acme/public.bin into your app (e.g. src/commercial/pubkey.bin), rebuild
+    # copy keys/acme/public.der into your app (e.g. src/commercial/public.der), rebuild
 
 The public half is what you ship in the app; the private half signs licenses and never leaves your keychain.
 
 If you run the shop, generate a second, revocable keypair for it:
 
     signet-issuer keygen --product acme --web
-    # copy keys/acme/web-public.bin into your app alongside public.bin
+    # copy keys/acme/web-public.der into your app alongside public.der
 
-The shop process loads `web-private.bin`; the root `private.bin` stays offline. Your app's verifier accepts both public keys (via `decode_and_verify_any`). If the shop host is ever compromised, rotating the web key stops the shop issuing with the old one, but every build already shipped has the old web public key compiled in and keeps accepting licenses signed with the stolen key until customers move to a build without it. Root-signed licenses are unaffected.
+The shop process loads `web-private.der`; the root `private.der` stays offline. Your app's verifier trusts both public keys (via `Verifier`). If the shop host is ever compromised, rotating the web key stops the shop issuing with the old one, but every build already shipped has the old web public key compiled in and keeps accepting licenses signed with the stolen key until customers move to a build without it. Root-signed licenses are unaffected.
 
 ### Issuing a license
 
@@ -70,11 +70,23 @@ Prints the base64 blob to stdout (paste it into your app's license screen) and a
 
     echo "<blob>" | signet-issuer verify --product acme -
 
+### Moving v1 licenses to v2
+
+Licenses signed before the ML-DSA-65 + Ed25519 format are v1 blobs with a bare Ed25519 signature. Two commands cover the move:
+
+    signet-issuer allowlist --product acme > v1-allowlist.txt   # SHA-256 of every v1 blob in the ledger
+    signet-issuer reissue --product acme > reissued.tsv         # v2 blob per v1 license, same claims
+
+`allowlist` rebuilds each v1 blob from its ledger row with the v1 `private.bin` (Ed25519 and the claims encoding are deterministic) and prints `<sha256>  <license_id>` per license. `reissue` signs the same claims again as v2, keeping `license_id`, `issued_at` and `expires_at`, appends a v2 ledger row, and prints `<license_id>\t<email>\t<blob>` so you can send each customer their new key. The [operator guide](docs/operator-guide.md#moving-to-v2-licenses) has the rollout order.
+
 ### Keys and ledger layout
 
-    keys/acme/{private,public}.bin        ledger/acme.jsonl
-    keys/acme/web-{private,public}.bin    (shop signing key, optional)
-    keys/globex/{private,public}.bin      ledger/globex.jsonl
+    keys/acme/{private,public}.der        ledger/acme.jsonl
+    keys/acme/web-{private,public}.der    (shop signing key, optional)
+    keys/acme/{,web-}{private,public}.bin (v1 Ed25519 keys, kept for the move to v2)
+    keys/globex/{private,public}.der      ledger/globex.jsonl
+
+Private keys are PKCS#8 DER, public keys SubjectPublicKeyInfo DER, both with the `id-MLDSA65-Ed25519-SHA512` OID from RFC 10073, so `openssl asn1parse -inform DER` can read them.
 
 Back up `keys/` offline. Rotating a product's root key invalidates every license already issued for that product (there's no overlap window), so plan to re-issue if you rotate. The web key is the exception: since verifiers accept both keys, it can be rotated without touching root-signed licenses, though apps already shipped keep trusting the old web public key until they're rebuilt without it.
 
@@ -88,7 +100,7 @@ Everything site-specific lives in files, not the binary, so one build runs any s
 
 - `catalog.toml` (per-site, git-ignored; path via `CATALOG_PATH`, default `./catalog.toml`) - shop title, `[[category]]` product lines, `[[sku]]` purchasable plans, `[[page]]`/`[[footer_link]]` footer entries, and optional `[analytics]`. Start from `catalog.example.toml`.
 - `content/<slug>.md` (per-site, git-ignored; path via `CONTENT_DIR`, default `./content`) - markdown for Terms, Privacy, and the like, served at `/p/<slug>` and read per request so edits need no restart. Starters in `content.example/`.
-- `keys/<category>/web-private.bin` - the shop's signing key for each category, from `keygen --web` above (mount it; the root `private.bin` stays offline).
+- `keys/<category>/web-private.der` - the shop's signing key for each category, from `keygen --web` above (mount it; the root `private.der` stays offline).
 
 Environment for `serve`: `STRIPE_API_KEY`, `STRIPE_WEBHOOK_SECRET`, `DATABASE_URL` (SQLite), `BASE_URL`, and optional `KEYS_DIR`, `CONTENT_DIR`, `CATALOG_PATH`, `BIND_ADDR` (default `127.0.0.1:8080`).
 
@@ -115,6 +127,8 @@ A paid session that fails a check (amount, currency or mode mismatch, unknown SK
     signet-shop dismiss <id>                  # close any open hold without issuing a license
     signet-shop reconcile --since YYYY-MM-DD  # fulfil paid sessions a missed webhook left behind
 
+Two more move shop-sold v1 licenses to v2: `signet-shop reissue` re-signs every unrevoked v1 license in the database with its category's web key, so the success page and download serve the v2 blob from then on, and `signet-shop allowlist <category>` prints the v1 allowlist for that category's unrevoked licenses (the v1 blob is kept in the `legacy_blob` column, so this works before and after `reissue`).
+
 See [docs/operator-guide.md](docs/operator-guide.md) for the webhook endpoint setup (pinned API version, events) and restricted-key permissions.
 
 The UI is self-hosted (strict CSP), with a system/light/dark theme toggle and a configurable footer (content pages, links, and a payment-data notice). A configured `[analytics]` host is added to the CSP automatically.
@@ -134,21 +148,25 @@ A prebuilt image is published to the GitHub Container Registry on every tag:
       -v signet-data:/data \
       ghcr.io/franzos/signet serve
 
-The container runs as uid 10001, not root. Bind mounts must be readable by that uid; `keygen` writes private keys 0600 owned by you, so `chown 10001 keys/*/web-private.bin` (or copy the web keys into a dir the container user can read) before starting. The `signet-data` volume is owned by the right uid automatically on first use.
+The container runs as uid 10001, not root. Bind mounts must be readable by that uid; `keygen` writes private keys 0600 owned by you, so `chown 10001 keys/*/web-private.der` (or copy the web keys into a dir the container user can read) before starting. The `signet-data` volume is owned by the right uid automatically on first use.
 
 ## Verifying a license in your app
 
-Your app needs the public key(s) and a signature check. Add the library with `cargo add signetlib`; its `codec::decode_and_verify_any` does it in one call, and the claims are a plain struct you match on. Embed both the root and web public keys so either signer verifies. The gist:
+Your app needs the public key(s) and a signature check. Add the library with `cargo add signetlib`; its `Verifier` does it in one call, and the claims are a plain struct you match on. Embed both the root and web public keys so either signer verifies. The gist:
 
-    let claims = signetlib::codec::decode_and_verify_any(&blob, &[root_key, web_key])?;
-    if claims.expired(now) { /* grace / lock */ }
+    let root = TrustedKey::from_spki_der(include_bytes!("keys/acme/public.der"))?;
+    let web = TrustedKey::from_spki_der(include_bytes!("keys/acme/web-public.der"))?;
+    let claims = Verifier::new(vec![root, web]).verify(&blob)?;
+    if claims.expires_at.is_some_and(|exp| now >= exp) { /* grace / lock */ }
     for feature in &claims.features { /* unlock */ }
+
+A v1 (Ed25519-only) blob is rejected unless the app also embeds the v1 public keys and an allowlist of the exact v1 blobs you issued (`Verifier::with_legacy_v1`); the [integration guide](docs/integration-guide.md#accepting-v1-licenses) shows how. Applications already in the field keep trusting Ed25519 until customers install a release built this way.
 
 Unknown feature strings and unknown claim fields are ignored on decode, so a newer issuer can add features an older binary hasn't learned yet without breaking verification. The `product` claim is defense-in-depth: the per-product signing key is the real gate, so a blob signed for one product simply won't verify against another's public key.
 
 ## Wire format
 
-Each blob is `base64(OPLB || v1 || cbor(SignedBlob))`, where `SignedBlob` carries the canonical CBOR-encoded claims plus an Ed25519 signature over those exact claim bytes. The `OPLB` magic and version byte let a verifier reject obvious garbage before spending CBOR-decode work, and keep future format changes detectable. The signature is checked against the observed claim bytes (not a re-serialized copy), so CBOR map-ordering differences across implementations can't break verification.
+Each blob is `base64(OPLB || 0x02 || cbor(SignedBlob))`, where `SignedBlob` carries the algorithm OID, a key id (the first 8 bytes of SHA-256 over the signer's public key file), the canonical CBOR-encoded claims, and an RFC 10073 `id-MLDSA65-Ed25519-SHA512` composite signature over those exact claim bytes with the context `signet-license-v2`. Both the ML-DSA-65 and the Ed25519 half must verify, so a break of either algorithm alone doesn't forge a license. A blob is about 4.8 KB of base64, almost all of it the 3373-byte signature. The verifier takes the algorithm from the trusted key the id selects and rejects a blob whose OID disagrees. The `OPLB` magic and version byte let a verifier reject obvious garbage before spending CBOR-decode work, and keep future format changes detectable. The signature is checked against the observed claim bytes (not a re-serialized copy), so CBOR map-ordering differences across implementations can't break verification.
 
 ## Building
 

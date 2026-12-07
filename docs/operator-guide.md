@@ -4,16 +4,16 @@ Running Signet has two sides: issuing licenses offline with `signet-issuer`, and
 
 ## Keys and the trust model
 
-Each product line gets its own Ed25519 keypair. There are two keys per product:
+Each product line gets its own keypair for the RFC 10073 composite signature `id-MLDSA65-Ed25519-SHA512` (ML-DSA-65 and Ed25519, both must verify). There are two keys per product:
 
-- A root key (`keys/<product>/private.bin` + `public.bin`). Keep the private half offline; it's the ultimate authority for that product. The app that consumes licenses bakes in the public half.
-- A web key (`keys/<product>/web-private.bin` + `web-public.bin`). This is the key the shop signs with, so it can live on the server. Because it's separate from the root key, you can rotate it without touching the root of trust. Rotating stops new issuance with the old web key, but apps already shipped keep trusting the old web public key until they're rebuilt without it, so a stolen web key mints valid licenses for those builds.
+- A root key (`keys/<product>/private.der` + `public.der`). Keep the private half offline; it's the ultimate authority for that product. The app that consumes licenses bakes in the public half.
+- A web key (`keys/<product>/web-private.der` + `web-public.der`). This is the key the shop signs with, so it can live on the server. Because it's separate from the root key, you can rotate it without touching the root of trust. Rotating stops new issuance with the old web key, but apps already shipped keep trusting the old web public key until they're rebuilt without it, so a stolen web key mints valid licenses for those builds.
 
 Keys and the ledger are written relative to the current working directory, so run the issuer from a consistent location (an operator's laptop or an air-gapped box).
 
 ## Issuing licenses (signet-issuer)
 
-`signet-issuer` is an offline CLI with three subcommands: `keygen`, `issue`, and `verify`.
+`signet-issuer` is an offline CLI with five subcommands: `keygen`, `issue`, `verify`, and, for licenses signed in the v1 format, `allowlist` and `reissue`.
 
 ### keygen
 
@@ -26,6 +26,8 @@ Generate a keypair for a product:
 - `--product` is required.
 - `--web` writes the revocable web keypair instead of the root pair.
 - `--force` is required to overwrite; without it, keygen refuses to clobber existing keys. Private keys are written `0600`.
+
+The private key is an 83-byte PKCS#8 DER file (`private.der`, `web-private.der`) holding the ML-DSA-65 seed and the Ed25519 private key; the public key is a 2005-byte SubjectPublicKeyInfo DER file (`public.der`, `web-public.der`). Both carry the OID `1.3.6.1.5.5.7.6.48`. v1 key files (`private.bin`, `public.bin` and their `web-` versions, raw 32-byte Ed25519) have different names, so keygen leaves them alone; keep them until the v1 licenses are gone, since `allowlist` needs `private.bin` and applications embed the v1 public keys during the move.
 
 ### issue
 
@@ -40,11 +42,11 @@ Sign a license, print the base64 blob to stdout, and append a row to the ledger:
       --feature orgs --max-orgs 50 \
       --feature saml
 
-Required: `--product`, `--customer`, `--email`, `--tier`. Optional: `--expires YYYY-MM-DD` (omit for a lifetime license; the date is taken as end-of-day UTC), `--feature` (repeatable, one per feature flag), `--max-orgs`, `--max-seats` (omit either for unlimited), `--private-key` (defaults to `keys/<product>/private.bin`), `--ledger` (defaults to `ledger/<product>.jsonl`), and `--note` (recorded in the ledger only).
+Required: `--product`, `--customer`, `--email`, `--tier`. Optional: `--expires YYYY-MM-DD` (omit for a lifetime license; the date is taken as end-of-day UTC), `--feature` (repeatable, one per feature flag), `--max-orgs`, `--max-seats` (omit either for unlimited), `--private-key` (defaults to `keys/<product>/private.der`), `--ledger` (defaults to `ledger/<product>.jsonl`), and `--note` (recorded in the ledger only).
 
 The blob is the only thing on stdout; the human-readable summary goes to stderr, so `signet-issuer issue ... > license.txt` captures just the license. `--tier` is a free-form marketing label; what an app actually unlocks is driven by `--feature`, not the tier string.
 
-The ledger (`ledger/<product>.jsonl`) is your record of what was issued: one JSON line per license with the id, customer, email, tier, expiry, features, limits, and note.
+The ledger (`ledger/<product>.jsonl`) is your record of what was issued: one JSON line per license with the id, customer, email, tier, expiry, features, limits, note, and `blob_version` (`2`; rows without it are v1 licenses).
 
 ### verify
 
@@ -53,11 +55,32 @@ Verify a blob against a public key and print its claims as JSON (this doubles as
     signet-issuer verify --product acme "<blob>"
     echo "<blob>" | signet-issuer verify --product acme -
 
-`--public-key` defaults to `keys/<product>/public.bin`. Pass `-` as the blob to read it from stdin. Verification failure exits with an error.
+`--public-key` defaults to `keys/<product>/public.der`. Pass `-` as the blob to read it from stdin. Verification failure exits with an error.
+
+A v1 blob is rejected unless you pass `--v1-allowlist <file>`, and then it must be in that file and verify against `--legacy-key` (repeatable, defaults to `keys/<product>/public.bin`). That is the same check an application makes, so it's how you confirm an allowlist before shipping it:
+
+    signet-issuer verify --product acme --v1-allowlist v1-allowlist.txt \
+      --legacy-key keys/acme/public.bin --legacy-key keys/acme/web-public.bin "<v1 blob>"
+
+### allowlist
+
+Print the v1 allowlist for the v1 licenses in the ledger:
+
+    signet-issuer allowlist --product acme > v1-allowlist.txt
+
+One line per license: the hex SHA-256 of the v1 blob, two spaces, and the license id. The ledger doesn't store blobs, so the command rebuilds each one from its row with the v1 `private.bin` (`--legacy-private-key` to point elsewhere); Ed25519 and the claims encoding are deterministic, so the rebuilt blob is byte for byte the one the customer has. A license signed with a different v1 key than this one won't match, and its customer's v1 blob will be rejected. `--ledger` works as for `issue`.
+
+### reissue
+
+Re-sign every v1 license in the ledger as v2:
+
+    signet-issuer reissue --product acme > reissued.tsv
+
+Each license keeps its claims, `license_id`, `issued_at` and `expires_at` included. Per license it prints `<license_id>\t<email>\t<blob>` to stdout and then appends a ledger row with `"blob_version":2`, so a failed append means a duplicate re-issue on the next run, never a lost blob; the count goes to stderr. The ledger is the only input, so it is issuing authority: anyone who can write `ledger/<product>.jsonl` can get licenses of their choosing re-issued, and it needs the same protection as `private.der`. A license that already has a v2 row is skipped, so a second run prints nothing. `--license-id <id>` re-signs just that one, even if it was re-issued before (for a blob that got lost before you sent it). `--private-key` and `--ledger` work as for `issue`. v2 signing is randomized, so two runs over the same license give different blobs; both verify.
 
 ## Running the shop (signet-shop)
 
-`signet-shop` is a single binary. It needs the web signing key for every product line in your catalog: at startup it loads `<KEYS_DIR>/<category>/web-private.bin` for each category and refuses to start if one is missing, so run `signet-issuer keygen --product <cat> --web` for each first.
+`signet-shop` is a single binary. It needs the web signing key for every product line in your catalog: at startup it loads `<KEYS_DIR>/<category>/web-private.der` for each category and refuses to start if one is missing, so run `signet-issuer keygen --product <cat> --web` for each first.
 
 ### Configuration: environment
 
@@ -164,7 +187,7 @@ License mail, operator sale notices and hold notices are written to the `mail_ou
 
 #### Operator commands
 
-These read the same environment as `serve`. `holds` and `dismiss` read the database only; `release` and `reconcile` also load the catalog and keys and connect to Stripe. None of them starts the web server or sends mail.
+These read the same environment as `serve`, and each one applies pending database migrations when it connects. `holds`, `dismiss` and `allowlist` use only the database; `reissue` also loads the catalog and keys; `release` and `reconcile` also load the catalog and keys and connect to Stripe. None of them starts the web server or sends mail.
 
     signet-shop holds [--all]
 
@@ -181,6 +204,14 @@ Closes any open hold without issuing a license: a session you have refunded or d
     signet-shop reconcile --since YYYY-MM-DD
 
 Lists the account's paid Checkout Sessions created since midnight UTC of that date and runs each through the webhook's fulfillment, then prints how many were fulfilled, already present, held (a revoked license counts as held), or failed. The list leaves out sessions tagged for another service. It prints no session ids, and exits non-zero when any session failed. Run it after webhook downtime; running it twice is harmless.
+
+    signet-shop reissue
+
+Re-signs every unrevoked v1 license in the database as v2 with its category's web key, keeping the claim bytes as they are. Each stored v1 blob must first pass an Ed25519 check against the category's v1 web key, `<KEYS_DIR>/<category>/web-public.bin`, so that file has to be in the keys directory next to `web-private.der`; a row that fails the check, or whose category has no `web-public.bin`, is never signed. The v1 blob moves to the `legacy_blob` column (added by migration `0004_legacy_blob.sql`, which the first `serve`, `reissue` or `allowlist` against the database applies), and the success page and download serve the v2 blob from then on. After that migration an older `signet-shop` binary no longer starts against the database, since it finds a migration it doesn't know. Revoked licenses stay v1, and a license whose category is no longer in the catalog is skipped and counted. Every row that isn't re-signed is listed with its session, license id and reason, for example `Not re-signed: session cs_live_a1b2, licence 9f3c...: decode license blob: license signature did not verify`, the run carries on with the remaining rows, and the command exits non-zero at the end. It sends no mail; running it twice is harmless.
+
+    signet-shop allowlist <category>
+
+Prints the v1 allowlist for the category's unrevoked licenses, in the same format as `signet-issuer allowlist`, from `legacy_blob` once re-signed and from `blob` before. A refunded or disputed license is left out, so applications built with this list reject its v1 blob.
 
 #### Sharing a Stripe account
 
@@ -231,3 +262,16 @@ If you want buyers emailed their license (and yourself notified of sales), add a
 ### Running and deployment
 
 `signet-shop` with no argument (or `serve`) starts the server on `BIND_ADDR`. A prebuilt container is published at `ghcr.io/franzos/signet`: mount your catalog, content, and keys, set the environment above, and put it behind a reverse proxy that terminates TLS (and set `TRUST_PROXY=1` there).
+
+## Moving to v2 licenses
+
+A v1 license carries only an Ed25519 signature, which anyone who can forge Ed25519 from the public key can fake. v2 adds ML-DSA-65 next to it. Applications in the field don't learn about v2 on their own: a release built before v2 rejects v2 blobs by its exact version check, and keeps accepting a forged Ed25519 signature until the customer installs a newer release. So the order matters:
+
+1. Generate the composite keys: `signet-issuer keygen --product <p>` and `--web`. The v1 `.bin` files stay where they are.
+2. Build the v1 allowlist: `signet-issuer allowlist --product <p>` for the ledger and `signet-shop allowlist <p>` for shop sales, concatenated into one file. Check it with `signet-issuer verify --v1-allowlist`.
+3. Ship an application release that trusts the v2 public keys, plus the v1 public keys and the allowlist (see the [integration guide](./integration-guide.md#accepting-v1-licenses)). From this release on, a v1 blob that isn't on the list is rejected.
+4. Mount the `web-private.der` keys, with the v1 `web-public.bin` beside them for `signet-shop reissue`, and restart the shop: new sales are v2.
+5. Re-issue: `signet-issuer reissue --product <p>` and send each customer the new blob; `signet-shop reissue` switches what the success page and download serve.
+6. Once customers run the new release and have their v2 blobs, ship a release without the v1 keys and allowlist.
+
+The shop switches after the release ships so new buyers on the old release still get a blob their application accepts. A sale between step 2 and step 4 is a v1 license that isn't on the shipped list: its buyer gets the v2 blob from `signet-shop reissue`, and a rebuilt allowlist covers it in the next release.

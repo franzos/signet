@@ -921,6 +921,40 @@ title = "Terms"
     }
 
     #[tokio::test]
+    async fn reissued_v1_licence_is_downloaded_as_v2() {
+        let state = test_state().await;
+        crate::cli::tests::insert_v1(&state.db, "cs_test_v1", "lic_v1").await;
+        crate::cli::reissue_v1(&state.db, &state.signing, &crate::cli::tests::v1_web_keys())
+            .await
+            .unwrap();
+
+        let req = with_conn(
+            Request::get("/success/download?session_id=cs_test_v1")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let resp = send(state.clone(), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let blob = body_string(resp).await;
+        assert_ne!(blob, crate::cli::tests::V1_BLOB);
+        assert_eq!(
+            signetlib::codec::blob_version(&blob).unwrap(),
+            signetlib::claims::BLOB_VERSION
+        );
+        let verifier = signetlib::Verifier::new(vec![state.signing["acme"].trusted_key().clone()]);
+        let claims = verifier.verify(&blob).unwrap();
+        assert_eq!(claims.license_id, "00112233445566778899aabbccddeeff");
+
+        let req = with_conn(
+            Request::get("/success?session_id=cs_test_v1")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let body = body_string(send(state, req).await).await;
+        assert!(body.contains(&blob), "{body}");
+    }
+
+    #[tokio::test]
     async fn success_shows_held_and_download_redirects() {
         let state = test_state().await;
         crate::db::insert_hold(&state.db, "cs_test_held", "missing_sku", None)

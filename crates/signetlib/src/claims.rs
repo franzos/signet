@@ -8,9 +8,10 @@
 //! ```
 //!
 //! `SignedBlob.claims_cbor` is the canonical CBOR encoding of [`Claims`];
-//! `SignedBlob.signature` is an Ed25519 signature over `claims_cbor`. The
-//! magic + version prefix makes future format changes detectable without
-//! gambling on CBOR self-description.
+//! `SignedBlob.signature` is an RFC 10073 `id-MLDSA65-Ed25519-SHA512`
+//! composite signature over `claims_cbor` with the context
+//! `signet-license-v2`. The magic + version prefix makes format changes
+//! detectable without gambling on CBOR self-description.
 //!
 //! All timestamps are Unix seconds (i64) so the on-wire shape stays the
 //! same across timezones and chrono / time-crate choices.
@@ -21,16 +22,25 @@ use serde::{Deserialize, Serialize};
 /// check reject obvious garbage before we spend CBOR-decode work on it.
 pub const BLOB_MAGIC: &[u8; 4] = b"OPLB";
 
-/// Wire-format version. Bump if [`Claims`] gains a non-backwards-compatible
-/// field; older apps reject unknown versions.
-pub const BLOB_VERSION: u8 = 1;
+/// Wire-format version. Older apps reject unknown versions.
+pub const BLOB_VERSION: u8 = 2;
+
+/// Ed25519-only format, accepted only for allowlisted blobs.
+pub const LEGACY_BLOB_VERSION: u8 = 1;
 
 /// Schema version stamped into [`Claims::v`]; independent of [`BLOB_VERSION`].
 pub const CLAIMS_VERSION: u8 = 1;
 
 /// CBOR-serialised payload inside the signed blob.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedBlob {
+    /// Dotted OID of the signing algorithm; must match the selected trusted key.
+    #[serde(rename = "a")]
+    pub algorithm: String,
+    /// First 8 bytes of SHA-256 over the signer's `SubjectPublicKeyInfo` DER.
+    #[serde(rename = "k", with = "serde_bytes")]
+    pub key_id: Vec<u8>,
     #[serde(rename = "c", with = "serde_bytes")]
     pub claims_cbor: Vec<u8>,
     #[serde(rename = "s", with = "serde_bytes")]

@@ -39,6 +39,8 @@ async fn main() -> Result<()> {
         Some("release") => cli::release(arg(2).as_deref()).await,
         Some("dismiss") => cli::dismiss(arg(2).as_deref()).await,
         Some("reconcile") => cli::reconcile(arg(2).as_deref(), arg(3).as_deref()).await,
+        Some("reissue") => cli::reissue().await,
+        Some("allowlist") => cli::allowlist(arg(2).as_deref()).await,
         None | Some("serve") => serve().await,
         Some("--help" | "-h" | "help") => {
             print_help();
@@ -61,7 +63,9 @@ fn print_help() {
          signet-shop holds [--all]                 List open holds (--all: resolved too), dead mail and revoked licences\n  \
          signet-shop release <session_id>          Issue the licence for a held, paid session\n  \
          signet-shop dismiss <id>                  Close an open hold without issuing a licence\n  \
-         signet-shop reconcile --since YYYY-MM-DD  Fulfil paid Checkout Sessions created since the date (UTC)\n"
+         signet-shop reconcile --since YYYY-MM-DD  Fulfil paid Checkout Sessions created since the date (UTC)\n  \
+         signet-shop reissue                       Re-sign every unrevoked v1 licence as v2 with its web key\n  \
+         signet-shop allowlist <category>          Print the v1 allowlist for a category's unrevoked licences\n"
     );
 }
 
