@@ -2058,14 +2058,15 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "polymail"
-version = "0.1.6"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6575ce3a49b88cb0674979f148ccbe22619867ebc1fff9d406afd7a11e7509d"
+checksum = "6942dd23a6248daa110b7c752886b8a2313a4ec436b97c88fbb237c2056fa8ce"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "lettermint",
  "lettre",
+ "rustls",
  "serde",
  "thiserror 2.0.18",
 ]
@@ -2804,6 +2805,7 @@ dependencies = [
  "include_dir",
  "polymail",
  "pulldown-cmark",
+ "rustls",
  "serde",
  "serde_json",
  "signetlib",
@@ -3841,7 +3843,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

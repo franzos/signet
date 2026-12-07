@@ -92,7 +92,7 @@ Gate on `features` (and `max_orgs` / `max_seats`), not on `tier`: the tier strin
 
 ## Key rotation
 
-The two-key setup (an offline root key, a server-side web key the shop signs with) lets you rotate the web key without reissuing every license. To stay verifiable across a rotation, embed both public keys and accept a match from either:
+The two-key setup (an offline root key, a server-side web key the shop signs with) lets you rotate the web key without reissuing root-signed licenses. Embed both public keys and accept a match from either. The web public key is compiled into your app, so after a rotation your shipped builds keep trusting the old web key until you ship one without it:
 
 ```rust
 use signetlib::codec::decode_and_verify_any;
@@ -107,7 +107,7 @@ let keys = [
 let claims = decode_and_verify_any(blob.trim(), &keys)?;
 ```
 
-Note there's no revocation: a signed license is valid until it expires. To cut one off early you rotate the signing key and reissue, so plan expiries accordingly.
+Note there's no revocation: a signed license is valid until it expires. Rotating the signing key and reissuing only cuts old licenses off in builds that no longer embed the old public key, so plan expiries accordingly.
 
 ## Wire format (if you're not using signetlib)
 

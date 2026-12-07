@@ -51,7 +51,7 @@ If you run the shop, generate a second, revocable keypair for it:
     signet-issuer keygen --product acme --web
     # copy keys/acme/web-public.bin into your app alongside public.bin
 
-The shop process loads `web-private.bin`; the root `private.bin` stays offline. Your app's verifier accepts both public keys (via `decode_and_verify_any`), so if the shop host is ever compromised you rotate the web key and re-issue only web-sold licenses, while root-signed licenses keep working.
+The shop process loads `web-private.bin`; the root `private.bin` stays offline. Your app's verifier accepts both public keys (via `decode_and_verify_any`). If the shop host is ever compromised, rotating the web key stops the shop issuing with the old one, but every build already shipped has the old web public key compiled in and keeps accepting licenses signed with the stolen key until customers move to a build without it. Root-signed licenses are unaffected.
 
 ### Issuing a license
 
@@ -76,7 +76,7 @@ Prints the base64 blob to stdout (paste it into your app's license screen) and a
     keys/acme/web-{private,public}.bin    (shop signing key, optional)
     keys/globex/{private,public}.bin      ledger/globex.jsonl
 
-Back up `keys/` offline. Rotating a product's root key invalidates every license already issued for that product (there's no overlap window), so plan to re-issue if you rotate. The web key is the exception: since verifiers accept both keys, it can be rotated without touching root-signed licenses.
+Back up `keys/` offline. Rotating a product's root key invalidates every license already issued for that product (there's no overlap window), so plan to re-issue if you rotate. The web key is the exception: since verifiers accept both keys, it can be rotated without touching root-signed licenses, though apps already shipped keep trusting the old web public key until they're rebuilt without it.
 
 ## signet-shop (web app)
 

@@ -7,7 +7,7 @@ Running Signet has two sides: issuing licenses offline with `signet-issuer`, and
 Each product line gets its own Ed25519 keypair. There are two keys per product:
 
 - A root key (`keys/<product>/private.bin` + `public.bin`). Keep the private half offline; it's the ultimate authority for that product. The app that consumes licenses bakes in the public half.
-- A web key (`keys/<product>/web-private.bin` + `web-public.bin`). This is the key the shop signs with, so it can live on the server. Because it's separate from the root key, you can rotate it without touching the root of trust: an app that embeds both public keys keeps verifying old and new licenses through a rotation.
+- A web key (`keys/<product>/web-private.bin` + `web-public.bin`). This is the key the shop signs with, so it can live on the server. Because it's separate from the root key, you can rotate it without touching the root of trust. Rotating stops new issuance with the old web key, but apps already shipped keep trusting the old web public key until they're rebuilt without it, so a stolen web key mints valid licenses for those builds.
 
 Keys and the ledger are written relative to the current working directory, so run the issuer from a consistent location (an operator's laptop or an air-gapped box).
 

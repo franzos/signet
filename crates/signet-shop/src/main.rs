@@ -20,6 +20,10 @@ pub(crate) const STRIPE_SERVICE: &str = "signet";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // aws-lc-rs offers X25519MLKEM768; stripe-edge and the mail clients keep an installed provider.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("a rustls crypto provider is already installed"))?;
     tracing_subscriber::fmt()
         .with_env_filter(
             // async-stripe logs request paths, Checkout session ids included, at WARN.
