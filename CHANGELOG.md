@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.2] - 2026-12-15
+
+### Security
+- lettre 0.11.26 and polymail 0.1.9 (RustSec advisories)
+
 ## [0.3.1] - 2026-12-07
 
 ### Security
