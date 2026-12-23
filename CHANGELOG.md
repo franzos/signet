@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.3] - 2026-12-23
+
+### Added
+- The shop reconciles paid sessions at startup and daily
+- Card statements name the shop (`SIGNET` suffix)
+
 ## [0.3.2] - 2026-12-15
 
 ### Security
