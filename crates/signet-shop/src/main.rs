@@ -74,6 +74,7 @@ async fn serve() -> Result<()> {
     if state.mail.is_some() {
         tokio::spawn(outbox::drain_loop(state.clone()));
     }
+    tokio::spawn(cli::reconcile_loop(state.clone()));
     let bind_addr = state.cfg.bind_addr.clone();
     let app = routes::router(state);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;

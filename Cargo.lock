@@ -3216,8 +3216,8 @@ dependencies = [
 
 [[package]]
 name = "stripe-edge"
-version = "0.1.4"
-source = "git+https://git.gofranz.com/franz/stripe-edge?tag=v0.1.4#c57b820ee1f031ec853bb17ff9ccc18e797a4a93"
+version = "0.1.5"
+source = "git+https://git.gofranz.com/franz/stripe-edge?tag=v0.1.5#31c90ebc6da4a6f8ca36cb9aeecc57317ae84bad"
 dependencies = [
  "async-stripe",
  "async-stripe-billing",
@@ -3294,7 +3294,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3940,7 +3940,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

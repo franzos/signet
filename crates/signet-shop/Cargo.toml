@@ -34,11 +34,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # (self-hosted) and Lettermint (HTTP) compiled in, both rustls.
 polymail = { version = "0.1.9", default-features = false, features = ["config", "smtp", "lettermint-reqwest-013"] }
 
-stripe-edge = { git = "https://git.gofranz.com/franz/stripe-edge", tag = "v0.1.4" }
+stripe-edge = { git = "https://git.gofranz.com/franz/stripe-edge", tag = "v0.1.5" }
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-stripe-edge = { git = "https://git.gofranz.com/franz/stripe-edge", tag = "v0.1.4", features = ["test-util"] }
+stripe-edge = { git = "https://git.gofranz.com/franz/stripe-edge", tag = "v0.1.5", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"

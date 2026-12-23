@@ -203,7 +203,7 @@ Closes any open hold without issuing a license: a session you have refunded or d
 
     signet-shop reconcile --since YYYY-MM-DD
 
-Lists the account's paid Checkout Sessions created since midnight UTC of that date and runs each through the webhook's fulfillment, then prints how many were fulfilled, already present, held (a revoked license counts as held), or failed. The list leaves out sessions tagged for another service. It prints no session ids, and exits non-zero when any session failed. Run it after webhook downtime; running it twice is harmless.
+Lists the account's paid Checkout Sessions created since midnight UTC of that date and runs each through the webhook's fulfillment, then prints how many were fulfilled, already present, held (a revoked license counts as held), or failed. The list leaves out sessions tagged for another service. It prints no session ids, and exits non-zero when any session failed. Running it twice is harmless. The server does the same at startup and daily for sessions created in the last three days, except that it leaves dismissed sales alone, so run it by hand only after a longer webhook outage.
 
     signet-shop reissue
 

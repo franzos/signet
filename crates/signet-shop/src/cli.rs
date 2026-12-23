@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
@@ -333,6 +334,55 @@ struct Tally {
     errors: usize,
 }
 
+const RECONCILE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const RECONCILE_RETRY: Duration = Duration::from_secs(60 * 60);
+/// By creation: a session can be paid a day later, and one daily run can fail.
+const RECONCILE_LOOKBACK: chrono::Duration = chrono::Duration::days(3);
+
+/// Fulfils recent paid sessions no webhook delivered: at startup, then daily, or an hour after a
+/// run with errors. A sale whose hold was dismissed is left alone.
+pub async fn reconcile_loop(state: AppState) {
+    loop {
+        let since = (Utc::now() - RECONCILE_LOOKBACK).timestamp();
+        let listed = async {
+            let sessions = state.stripe.paid_sessions_since(since).await?;
+            without_resolved_holds(&state.db, sessions).await
+        };
+        let ok = match listed.await {
+            Ok(sessions) => {
+                let t = reconcile_sessions(&state, &sessions).await;
+                tracing::info!(
+                    fulfilled = t.fulfilled,
+                    present = t.present,
+                    held = t.held,
+                    errors = t.errors,
+                    "reconciled paid sessions"
+                );
+                t.errors == 0
+            }
+            Err(e) => {
+                tracing::error!("reconcile: listing paid sessions failed: {e:#}");
+                false
+            }
+        };
+        tokio::time::sleep(if ok { RECONCILE_EVERY } else { RECONCILE_RETRY }).await;
+    }
+}
+
+/// Drops the sessions whose hold was dismissed or released.
+async fn without_resolved_holds(
+    pool: &SqlitePool,
+    mut sessions: Vec<SessionInfo>,
+) -> Result<Vec<SessionInfo>> {
+    let holds = db::list_holds(pool, true).await?;
+    sessions.retain(|s| {
+        !holds
+            .iter()
+            .any(|h| h.resolved_at.is_some() && h.session_id == s.id)
+    });
+    Ok(sessions)
+}
+
 /// Runs each paid session through the webhook's fulfil path.
 async fn reconcile_sessions(state: &AppState, sessions: &[SessionInfo]) -> Tally {
     let mut t = Tally::default();
@@ -404,6 +454,23 @@ pub(crate) mod tests {
                 ..Tally::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn the_daily_run_skips_a_dismissed_sale() {
+        let state = test_state().await;
+        for id in ["cs_dismissed", "cs_held"] {
+            db::insert_hold(&state.db, id, "no_signing_key", None)
+                .await
+                .unwrap();
+        }
+        dismiss_hold(&state.db, "cs_dismissed").await.unwrap();
+        let sessions = ["cs_dismissed", "cs_held", "cs_new"].map(|id| paid_session(id, SKU));
+        let kept = without_resolved_holds(&state.db, sessions.into())
+            .await
+            .unwrap();
+        let ids: Vec<_> = kept.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["cs_held", "cs_new"]);
     }
 
     #[tokio::test]
