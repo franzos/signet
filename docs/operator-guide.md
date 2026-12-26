@@ -207,25 +207,33 @@ A dispute or inquiry you can still answer is a notice in `holds`, under `dispute
 
 A refund or dispute on a held session is written onto the hold, and `release` then refuses it. After the dispute is won the hold's reason becomes `dispute_over:<charge id>`, a notice goes out, and `release` accepts it; if the sale also fails another check, the first `release` names it and stops, and a second one goes through. A refund or dispute whose charge Stripe refuses to look up is held under `charge:<charge id>` instead of a session id, with reason `lookup_failed:permanent`, and a hold notice goes to the operator. A refund or dispute of a charge with no Checkout Session is not a sale of this shop and is acknowledged without a hold.
 
+#### Rate limits
+
+`/checkout`, `/success` and `/success/download` allow a client five requests at once and one every two seconds after that. A client is an IPv4 address or an IPv6 /64 network, taken from the proxy's headers when `TRUST_PROXY` is set. Behind that, everything that costs Stripe calls shares one limit of 5 per second with bursts of 20: creating a checkout, and a success page for a session the database doesn't know. Past it a checkout answers 429 and the success page shows the pending page. Pages and downloads of sold licenses never count against it. All three routes send `Cache-Control: no-store`, and the license page loads no analytics script.
+
 #### Mail outbox
 
-License mail, operator sale notices and hold notices are written to the `mail_outbox` table in the same transaction as the license or hold, and the running server sends them in the background every 15 seconds. A failed send retries with a backoff that starts at 30 seconds and doubles up to 6 hours. After 20 failed attempts a row is dead: it is no longer sent and is counted in the `holds` output. Mail queued by `release` or `reconcile` goes out from the running server.
+License mail, operator sale notices and hold notices are written to the `mail_outbox` table in the same transaction as the license or hold, and the running server sends them in the background every 15 seconds. A failed send retries with a backoff that starts at 30 seconds and doubles up to 6 hours. An attempt is counted before the send, so a mail whose result can't be stored waits out the backoff too. After 20 failed attempts a row is dead: it is no longer sent and is listed in the `holds` output. Mail queued by `release`, `resend` or `reconcile` goes out from the running server.
 
 #### Operator commands
 
-These read the same environment as `serve`, and each one applies pending database migrations when it connects. `holds`, `dismiss` and `allowlist` use only the database; `reissue` also loads the catalog and keys; `release` and `reconcile` also load the catalog and keys and connect to Stripe. None of them starts the web server or sends mail.
+These read the same environment as `serve`, and each one applies pending database migrations when it connects. `holds`, `dismiss` and `allowlist` use only the database; `reissue` and `resend` also load the catalog and keys; `release` and `reconcile` do that and call Stripe. None of them starts the web server or sends mail.
 
     signet-shop holds [--all]
 
-Lists open holds (with `--all`, resolved ones too) with their age, session id (or `charge:<charge id>`, `event:<event id>`, `dispute:<dispute id>`, `inquiry:<dispute id>`) and reason, the number of dead outbox rows, and every revoked license with its revocation time, session id and reason.
+Lists open holds (with `--all`, resolved ones too) with their age, session id (or `charge:<charge id>`, `event:<event id>`, `dispute:<dispute id>`, `inquiry:<dispute id>`) and reason, every dead mail with its session id, kind and recipient, and every revoked license with its revocation time, session id and reason.
 
     signet-shop release <session_id>
 
-Issues the license for a held session after you have checked it. The session must have an open hold that carries no refund or dispute, must be paid according to Stripe, and its latest charge must be neither refunded nor disputed: a refunded or disputed charge is written onto the hold and the release fails. The amount, currency and mode checks are skipped; an unknown SKU or a missing signing key still fails. Minting, resolving the hold and queueing the mail happen in one transaction, and the buyer's success page shows the license from then on. Releasing the same session again fails, since its hold is resolved.
+Issues the license for a held session after you have checked it. The session must have a hold, open or dismissed, that carries no refund or dispute and no license, must be paid according to Stripe, and its latest charge must be neither refunded nor disputed: a refunded or disputed charge is written onto the hold and the release fails. The amount, currency and mode checks are skipped; an unknown SKU or a missing signing key still fails. Minting, resolving the hold and queueing the mail happen in one transaction, and the buyer's success page shows the license from then on. Releasing the same session again fails, since it has a license.
+
+    signet-shop resend <session_id>
+
+Queues the buyer's license mail again, for a buyer who lost it or a license reinstated after a dispute. It fails for a revoked license.
 
     signet-shop dismiss <id>
 
-Closes any open hold without issuing a license: a session you have refunded or decided not to fulfil, a `charge:` hold, or an `event:` hold. It mints nothing and contacts no one. A `charge:` hold records a refund or dispute that could not be matched to a sale, so before closing it find the charge in Stripe and revoke any matching license by hand. The hold stays in `holds --all` as resolved. A dismissed sale stays closed: a reload of the success page, a redelivered webhook, a refund or `reconcile` changes nothing.
+Closes any open hold without issuing a license: a session you have refunded or decided not to fulfil, a `charge:` hold, or an `event:` hold. `release` still accepts a session dismissed by mistake. It mints nothing and contacts no one. A `charge:` hold records a refund or dispute that could not be matched to a sale, so before closing it find the charge in Stripe and revoke any matching license by hand. The hold stays in `holds --all` as resolved. A dismissed sale stays closed: a reload of the success page, a redelivered webhook, a refund or `reconcile` changes nothing.
 
     signet-shop reconcile --since YYYY-MM-DD
 

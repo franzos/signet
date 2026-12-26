@@ -131,6 +131,11 @@ pub async fn fulfill(state: &AppState, session_id: &str) -> Result<Option<Fulfil
     {
         return Ok(Some(FulfillOutcome::Held));
     }
+    // Only an id the database doesn't know costs Stripe calls; the page tries again on reload.
+    if state.stripe_calls.check().is_err() {
+        tracing::warn!("stripe call limit reached, success page answers pending");
+        return Ok(Some(FulfillOutcome::Pending));
+    }
     let Some(info) = (state.lookups.session)(state, session_id).await? else {
         return Ok(None);
     };
@@ -352,6 +357,7 @@ term = "365d"
             signing: std::sync::Arc::new(signing),
             db: crate::db::connect("sqlite::memory:").await.unwrap(),
             mail: None,
+            stripe_calls: crate::state::stripe_calls(),
             // Over the offline client every lookup fails as unreachable.
             lookups: crate::state::StripeLookups::live(),
         }

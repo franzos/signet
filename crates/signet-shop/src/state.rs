@@ -20,6 +20,8 @@ pub struct AppState {
     pub db: sqlx::SqlitePool,
     /// Purchase-email sender; `None` when no mail provider is configured.
     pub mail: Option<Arc<MailService>>,
+    /// Bounds the Stripe calls strangers can cause, over all clients.
+    pub stripe_calls: Arc<governor::DefaultDirectRateLimiter>,
     /// The Stripe reads fulfilment depends on; `StripeLookups::live()` outside tests.
     pub lookups: StripeLookups,
 }
@@ -104,9 +106,19 @@ impl AppState {
             signing: Arc::new(signing),
             db,
             mail,
+            stripe_calls: stripe_calls(),
             lookups: StripeLookups::live(),
         })
     }
+}
+
+/// Several apps share the account's Stripe rate limit: 5 a second, bursts of 20.
+pub fn stripe_calls() -> Arc<governor::DefaultDirectRateLimiter> {
+    use std::num::NonZeroU32;
+    const PER_SECOND: NonZeroU32 = NonZeroU32::new(5).unwrap();
+    const BURST: NonZeroU32 = NonZeroU32::new(20).unwrap();
+    let quota = governor::Quota::per_second(PER_SECOND).allow_burst(BURST);
+    Arc::new(governor::RateLimiter::direct(quota))
 }
 
 /// Load `keys/<category>/web-private.der` (the web signing key, never

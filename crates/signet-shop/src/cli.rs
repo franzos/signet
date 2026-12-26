@@ -18,6 +18,7 @@ use crate::outbox;
 use crate::state::AppState;
 
 const RELEASE_USAGE: &str = "usage: signet-shop release <session_id>";
+const RESEND_USAGE: &str = "usage: signet-shop resend <session_id>";
 const DISMISS_USAGE: &str = "usage: signet-shop dismiss <id>";
 const RECONCILE_USAGE: &str = "usage: signet-shop reconcile --since YYYY-MM-DD";
 const ALLOWLIST_USAGE: &str = "usage: signet-shop allowlist <category>";
@@ -57,7 +58,17 @@ async fn holds_report(pool: &SqlitePool, all: bool, now: i64) -> Result<String> 
             h.reason
         )?;
     }
-    writeln!(out, "Dead mail: {}", db::dead_mail_count(pool).await?)?;
+    let dead = db::dead_mail(pool).await?;
+    writeln!(out, "Dead mail: {}", dead.len())?;
+    for m in &dead {
+        writeln!(
+            out,
+            "  {}  {}  {}",
+            outbox::session_of(m).as_deref().unwrap_or("-"),
+            m.kind,
+            m.recipient
+        )?;
+    }
     let revoked = db::list_revoked(pool).await?;
     writeln!(out, "Revoked licences: {}", revoked.len())?;
     for lic in &revoked {
@@ -111,6 +122,31 @@ pub async fn release(session_id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `signet-shop resend <session_id>`. The running server sends the mail.
+pub async fn resend(session_id: Option<&str>) -> Result<()> {
+    let id = session_id.ok_or_else(|| anyhow!(RESEND_USAGE))?;
+    let state = AppState::build(AppConfig::from_env()?).await?;
+    let to = resend_licence(&state, id).await?;
+    println!("Licence mail for {id} queued to {to}");
+    Ok(())
+}
+
+/// Queues the licence mail again and returns its recipient.
+async fn resend_licence(state: &AppState, session_id: &str) -> Result<String> {
+    let rec = db::get_by_session(&state.db, session_id)
+        .await?
+        .ok_or_else(|| anyhow!("no licence for {session_id}"))?;
+    if let Some(reason) = &rec.revoked_reason {
+        bail!("the licence for {session_id} is revoked: {reason}");
+    }
+    let mail = outbox::rows_for(state, &rec)
+        .into_iter()
+        .find(|m| m.kind == outbox::LICENSE)
+        .ok_or_else(|| anyhow!("mail is off, or the sale has no address"))?;
+    db::queue_mail(&state.db, &mail).await?;
+    Ok(mail.recipient)
+}
+
 /// `signet-shop dismiss <id>`. Reads the database only; no Stripe connection.
 pub async fn dismiss(id: Option<&str>) -> Result<()> {
     let id = id.ok_or_else(|| anyhow!(DISMISS_USAGE))?;
@@ -138,11 +174,12 @@ async fn dismiss_hold(pool: &SqlitePool, id: &str) -> Result<String> {
     )
 }
 
-/// The session's open hold; an error without one or when it records a refund or dispute.
+/// The session's hold, dismissed or not; an error without one, when a licence came of it, or when
+/// it records a refund or dispute.
 async fn releasable(state: &AppState, session_id: &str) -> Result<db::Hold> {
-    let hold = db::open_hold(&state.db, session_id)
+    let hold = db::hold_without_licence(&state.db, session_id)
         .await?
-        .ok_or_else(|| anyhow!("no open hold for {session_id}"))?;
+        .ok_or_else(|| anyhow!("no hold to release for {session_id}"))?;
     if db::is_reversed(&hold.reason) {
         bail!(
             "hold for {session_id} records {}: the payment was refunded or disputed, not releasing",
@@ -672,7 +709,7 @@ pub(crate) mod tests {
         let state = test_state().await;
         let s = paid_session("cs_nohold", SKU);
         let err = release_paid(&state, &s).await.unwrap_err();
-        assert_eq!(err.to_string(), "no open hold for cs_nohold");
+        assert_eq!(err.to_string(), "no hold to release for cs_nohold");
 
         let mut s = paid_session("cs_unpaid", SKU);
         s.metadata.remove("sku");
@@ -762,6 +799,45 @@ pub(crate) mod tests {
             .is_none());
         let err = dismiss_hold(&state.db, "charge:ch_x").await.unwrap_err();
         assert_eq!(err.to_string(), "no open hold for charge:ch_x");
+    }
+
+    #[tokio::test]
+    async fn resend_queues_the_licence_mail_again() {
+        let state = with_mail(test_state().await, &TestMailer::default());
+        let s = paid_session("cs_resend", SKU);
+        fulfill::fulfill_paid_session(&state, &s).await.unwrap();
+        let licences = async || -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM mail_outbox WHERE kind = 'license'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap()
+        };
+        assert_eq!(licences().await, 1);
+        let to = resend_licence(&state, &s.id).await.unwrap();
+        assert_eq!((to.as_str(), licences().await), ("buyer@acme.example", 2));
+
+        assert!(resend_licence(&state, "cs_unknown").await.is_err());
+        db::insert_hold(&state.db, &s.id, "refund:ch_1", None)
+            .await
+            .unwrap();
+        let err = resend_licence(&state, &s.id).await.unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err:#}");
+        assert_eq!(licences().await, 2);
+    }
+
+    #[tokio::test]
+    async fn release_takes_a_dismissed_hold() {
+        let state = test_state().await;
+        let mut s = paid_session("cs_dismissed_by_mistake", SKU);
+        s.amount_total = Some(1);
+        fulfill::fulfill_paid_session(&state, &s).await.unwrap();
+        dismiss_hold(&state.db, &s.id).await.unwrap();
+        release_paid(&state, &s).await.unwrap();
+        assert!(matches!(
+            fulfill::fulfill_paid_session(&state, &s).await.unwrap(),
+            FulfillOutcome::Ready { .. }
+        ));
+        assert!(release_paid(&state, &s).await.is_err(), "released once");
     }
 
     /// Neither a reload of the success page nor a refund wakes a dismissed sale.

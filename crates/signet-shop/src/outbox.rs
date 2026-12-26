@@ -62,6 +62,12 @@ pub fn rows_for(state: &AppState, rec: &StoredLicense) -> Vec<NewMail> {
     rows
 }
 
+/// The session an outbox row is about.
+pub fn session_of(row: &OutboxMail) -> Option<String> {
+    let p: SalePayload = serde_json::from_str(&row.payload).ok()?;
+    Some(p.session_id)
+}
+
 /// The operator notice for a new hold; `None` when mail or the operator address is off.
 pub fn hold_row(state: &AppState, session_id: &str, reason: &str) -> Option<NewMail> {
     let op = state.mail.as_ref()?.operator_address()?;
@@ -107,6 +113,7 @@ pub(crate) async fn drain_once(state: &AppState, now: i64) -> Result<()> {
             db::mark_sent(&state.db, row.id).await?;
             continue;
         };
+        db::start_attempt(&state.db, row.id, now + backoff(row.attempts)).await?;
         match mail.send(&email).await {
             Ok(()) => db::mark_sent(&state.db, row.id).await?,
             Err(e) => {
@@ -117,7 +124,6 @@ pub(crate) async fn drain_once(state: &AppState, now: i64) -> Result<()> {
                     retryable = e.is_retryable(),
                     "outbox send failed"
                 );
-                db::mark_failed(&state.db, row.id, now + backoff(row.attempts)).await?;
             }
         }
     }
@@ -327,7 +333,10 @@ pub(crate) mod tests {
         drain_once(&state, t2).await.unwrap();
         assert_eq!(
             rows(&state).await,
-            [row(LICENSE, 2, t2, true), row(SALE_NOTICE, 2, t2, true)]
+            [
+                row(LICENSE, 3, t2 + 120, true),
+                row(SALE_NOTICE, 3, t2 + 120, true)
+            ]
         );
         assert_eq!(
             *mailer.sent.lock().unwrap(),
@@ -338,6 +347,26 @@ pub(crate) mod tests {
         );
         drain_once(&state, t2 + 100_000).await.unwrap();
         assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+    }
+
+    /// A full disk after a successful send must not mail the buyer every 15 seconds.
+    #[tokio::test]
+    async fn an_attempt_is_counted_before_the_send() {
+        let mailer = TestMailer::default();
+        let state = with_mail(test_state().await, &mailer);
+        sold(&state, "cs_full_disk", 1_000).await;
+        sqlx::query(
+            "CREATE TRIGGER full_disk BEFORE UPDATE OF sent_at ON mail_outbox
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        assert!(drain_once(&state, 1_000).await.is_err());
+        let sent = mailer.sent.lock().unwrap().len();
+        assert_eq!(sent, 1);
+        let first = rows(&state).await.remove(0);
+        assert_eq!((first.attempts, first.next_attempt_at), (1, 1_030));
     }
 
     #[tokio::test]
@@ -354,14 +383,14 @@ pub(crate) mod tests {
         let due = db::due_mail(&state.db, 0, DRAIN_BATCH).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].kind, SALE_NOTICE);
-        assert_eq!(db::dead_mail_count(&state.db).await.unwrap(), 1);
+        assert_eq!(db::dead_mail(&state.db).await.unwrap().len(), 1);
 
         drain_once(&state, 0).await.unwrap();
         assert_eq!(
             *mailer.sent.lock().unwrap(),
             ["New license sold: Acme Business (annual)"]
         );
-        assert_eq!(db::dead_mail_count(&state.db).await.unwrap(), 1);
+        assert_eq!(db::dead_mail(&state.db).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -399,7 +428,7 @@ pub(crate) mod tests {
         assert_eq!(after.len(), 6);
         assert!(after.iter().all(|r| r.sent && r.attempts == 0), "{after:?}");
         assert!(mailer.sent.lock().unwrap().is_empty());
-        assert_eq!(db::dead_mail_count(&state.db).await.unwrap(), 0);
+        assert_eq!(db::dead_mail(&state.db).await.unwrap().len(), 0);
     }
 
     #[tokio::test]

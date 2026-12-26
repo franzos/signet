@@ -1,3 +1,5 @@
+use std::net::{IpAddr, Ipv6Addr};
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -5,6 +7,8 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Deserialize;
 use stripe_edge::{CheckoutSpec, CustomField, Line, Mode};
+use tower_governor::key_extractor::{KeyExtractor, PeerIpKeyExtractor, SmartIpKeyExtractor};
+use tower_governor::GovernorError;
 
 use crate::render::page;
 use crate::state::AppState;
@@ -14,52 +18,39 @@ pub fn router(state: AppState) -> Router {
     use axum::extract::DefaultBodyLimit;
     use std::sync::Arc;
     use tower_governor::governor::GovernorConfigBuilder;
-    use tower_governor::key_extractor::SmartIpKeyExtractor;
     use tower_governor::GovernorLayer;
     use tower_http::set_header::SetResponseHeaderLayer;
 
-    // Per-IP limiter on the endpoints that reach Stripe (denial-of-wallet). The
-    // key extractor is selected by TRUST_PROXY: the default PeerIpKeyExtractor
-    // keys on the direct peer (requires `into_make_service_with_connect_info`),
-    // which behind a proxy/LB collapses to one global bucket. Set TRUST_PROXY for
-    // trusted-proxy deployments to use SmartIpKeyExtractor (X-Forwarded-For);
-    // never enable it when directly exposed, as that header is then spoofable.
-    let peer_cfg = GovernorConfigBuilder::default()
+    // One client gets one request every two seconds after a burst of five on the endpoints that
+    // can reach Stripe.
+    let per_client = GovernorConfigBuilder::default()
         .per_second(2)
         .burst_size(5)
+        .key_extractor(ClientKey {
+            trust_proxy: state.cfg.trust_proxy,
+        })
         .finish()
         .expect("valid governor config");
-    let smart_cfg = GovernorConfigBuilder::default()
-        .per_second(2)
-        .burst_size(5)
-        .key_extractor(SmartIpKeyExtractor)
-        .finish()
-        .expect("valid governor config");
-    // The keyed limiters never evict idle keys on their own; prune both
-    // periodically so the per-IP state map stays bounded.
-    let peer_limiter = peer_cfg.limiter().clone();
-    let smart_limiter = smart_cfg.limiter().clone();
+    // The keyed limiter never evicts idle keys on its own; prune it periodically so the state map
+    // stays bounded.
+    let limiter = per_client.limiter().clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            peer_limiter.retain_recent();
-            smart_limiter.retain_recent();
+            limiter.retain_recent();
         }
     });
-    // Routes defined once; the two branches only differ in the layer's key
-    // extractor type, and `.layer()` erases the service so both are Router<AppState>.
-    let limited_base = || {
-        Router::new()
-            .route("/checkout", post(checkout))
-            .route("/success", get(success))
-            .route("/success/download", get(success_download))
-    };
-    let limited = if state.cfg.trust_proxy {
-        limited_base().layer(GovernorLayer::new(Arc::new(smart_cfg)))
-    } else {
-        limited_base().layer(GovernorLayer::new(Arc::new(peer_cfg)))
-    };
+    let limited = Router::new()
+        .route("/checkout", post(checkout))
+        .route("/success", get(success))
+        .route("/success/download", get(success_download))
+        .layer(GovernorLayer::new(Arc::new(per_client)))
+        // The session id in the URL is the buyer's secret and the page carries the licence.
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ));
 
     // Self-hosted static UI plus a redirect out to Stripe. The Buy form POSTs to
     // /checkout, which 303-redirects to checkout.stripe.com; browsers apply
@@ -105,6 +96,31 @@ pub fn router(state: AppState) -> Router {
         // Add HSTS only when this process terminates TLS:
         // .layer(SetResponseHeaderLayer::overriding(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000; includeSubDomains")))
         .with_state(state)
+}
+
+/// Rate limit key: the client's address, or its /64 for IPv6, since one host has all of those.
+///
+/// Behind a proxy the address comes from its headers, which `TRUST_PROXY` enables; directly
+/// exposed, a client could set them itself, so the peer address counts.
+#[derive(Clone, Copy)]
+struct ClientKey {
+    trust_proxy: bool,
+}
+
+impl KeyExtractor for ClientKey {
+    type Key = IpAddr;
+
+    fn extract<T>(&self, req: &axum::http::Request<T>) -> Result<IpAddr, GovernorError> {
+        let ip = if self.trust_proxy {
+            SmartIpKeyExtractor.extract(req)?
+        } else {
+            PeerIpKeyExtractor.extract(req)?
+        };
+        Ok(match ip.to_canonical() {
+            IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into(),
+            v4 => v4,
+        })
+    }
 }
 
 /// Origin (`https://host[:port]`) of an analytics `src`, for the CSP allowlist.
@@ -331,6 +347,14 @@ async fn checkout(State(state): State<AppState>, Form(form): Form<CheckoutForm>)
     let Some(sku) = state.catalog.by_id(&form.sku) else {
         return (StatusCode::BAD_REQUEST, "unknown product").into_response();
     };
+    if state.stripe_calls.check().is_err() {
+        tracing::warn!("stripe call limit reached, checkout refused");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "The shop is busy. Please try again in a minute.",
+        )
+            .into_response();
+    }
     let spec = checkout_spec(&state, sku);
     let idem_key = format!("checkout:{}", uuid::Uuid::new_v4());
     match state.stripe.create_checkout(spec, &idem_key).await {
@@ -404,7 +428,9 @@ async fn success(
     if !is_valid_session_id(&q.session_id) {
         return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
     }
-    let ch = chrome(&state, &headers);
+    let mut ch = chrome(&state, &headers);
+    // No third-party script on the page that shows the licence.
+    ch.analytics = None;
     match fulfill::fulfill(&state, &q.session_id).await {
         Ok(Some(fulfill::FulfillOutcome::Ready { licence, .. })) => page(&SuccessTemplate {
             pending: false,
@@ -1058,7 +1084,7 @@ title = "Terms"
         let err = crate::cli::release_paid(&state, &session)
             .await
             .unwrap_err();
-        assert_eq!(err.to_string(), "no open hold for cs_test_release");
+        assert_eq!(err.to_string(), "no hold to release for cs_test_release");
         assert_eq!(count(&state, "licenses").await, 1);
         assert_eq!(
             outbox_kinds(&state).await,
@@ -1313,5 +1339,83 @@ title = "Terms"
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let holds = crate::db::list_holds(&state.db, true).await.unwrap();
         assert!(holds.is_empty());
+    }
+    fn from_ip(ip: &str, path: &str) -> Request<Body> {
+        let mut req = Request::get(path).body(Body::empty()).unwrap();
+        let addr = SocketAddr::new(ip.parse().unwrap(), 1234);
+        req.extensions_mut().insert(ConnectInfo(addr));
+        req
+    }
+
+    #[tokio::test]
+    async fn one_ipv6_network_is_one_client() {
+        let app = router(test_state().await);
+        let get = async |ip: &str| {
+            let req = from_ip(ip, "/success?session_id=cs_nobody");
+            app.clone().oneshot(req).await.unwrap().status()
+        };
+        for host in 1..=5 {
+            let status = get(&format!("2001:db8:1:1::{host}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            get("2001:db8:1:1:ffff::1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(get("2001:db8:1:2::1").await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_global_limit_spares_a_stored_licence() {
+        let state = test_state().await;
+        let sold = crate::fulfill::tests::paid_session("cs_sold_already", "acme-annual");
+        fulfill::fulfill_paid_session(&state, &sold).await.unwrap();
+        while state.stripe_calls.check().is_ok() {}
+
+        let resp = send(
+            state.clone(),
+            from_ip("192.0.2.1", "/success?session_id=cs_new"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "the pending page, not a 404");
+        let path = "/success/download?session_id=cs_sold_already";
+        let resp = send(state.clone(), from_ip("192.0.2.1", path)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut req = Request::post("/checkout")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("sku=acme-annual"))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
+        let resp = send(state, req).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn the_licence_page_is_not_cached_and_has_no_analytics() {
+        let toml = format!("{CATALOG}\n[analytics]\nsrc = \"https://stats.example/s.js\"\n");
+        let state = state_from(&toml, PathBuf::from("content")).await;
+        let sold = crate::fulfill::tests::paid_session("cs_page", "acme-annual");
+        fulfill::fulfill_paid_session(&state, &sold).await.unwrap();
+        for (path, analytics, cache) in [
+            ("/", true, None),
+            ("/success?session_id=cs_page", false, Some("no-store")),
+            (
+                "/success/download?session_id=cs_page",
+                false,
+                Some("no-store"),
+            ),
+        ] {
+            let resp = send(state.clone(), from_ip("192.0.2.2", path)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let header = resp.headers().get(header::CACHE_CONTROL).cloned();
+            assert_eq!(
+                header.as_ref().map(|v| v.to_str().unwrap()),
+                cache,
+                "{path}"
+            );
+            let body = body_string(resp).await;
+            assert_eq!(body.contains("stats.example"), analytics, "{path}");
+        }
     }
 }

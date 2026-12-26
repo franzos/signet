@@ -113,9 +113,9 @@ pub fn is_reversed(reason: &str) -> bool {
     reason.starts_with("refund:") || reason.starts_with("dispute:")
 }
 
-/// Resolve the session's open hold and insert its licence and `mail` in one
-/// transaction. Returns `false`, changing nothing, when there is no open hold or
-/// the hold records a refund or dispute.
+/// Resolve the session's hold and insert its licence and `mail` in one
+/// transaction; a dismissed hold will do. Returns `false`, changing nothing, when
+/// there is no hold, it records a refund or dispute, or a licence exists.
 pub async fn release_hold(
     pool: &SqlitePool,
     rec: &StoredLicense,
@@ -125,7 +125,7 @@ pub async fn release_hold(
     // Writing first takes the write lock, so a concurrent reversal lands wholly before or after.
     let claimed = sqlx::query(&format!(
         "UPDATE holds SET resolved_at = strftime('%s','now')
-         WHERE session_id = ? AND resolved_at IS NULL AND {NOT_REVERSED}"
+         WHERE session_id = ? AND {NOT_REVERSED}"
     ))
     .bind(&rec.stripe_session_id)
     .execute(&mut *tx)
@@ -356,9 +356,21 @@ pub async fn is_dismissed(pool: &SqlitePool, session_id: &str) -> Result<bool> {
     Ok(dismissed)
 }
 
-/// Replace an open hold's reason.
+/// The session's hold as long as no licence came of it, dismissed or not.
+pub async fn hold_without_licence(pool: &SqlitePool, session_id: &str) -> Result<Option<Hold>> {
+    let row = sqlx::query_as::<_, Hold>(
+        "SELECT session_id, reason, created_at, resolved_at FROM holds WHERE session_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM licenses WHERE stripe_session_id = ?1)",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Replace a hold's reason.
 pub async fn set_hold_reason(pool: &SqlitePool, session_id: &str, reason: &str) -> Result<()> {
-    sqlx::query("UPDATE holds SET reason = ? WHERE session_id = ? AND resolved_at IS NULL")
+    sqlx::query("UPDATE holds SET reason = ? WHERE session_id = ?")
         .bind(reason)
         .bind(session_id)
         .execute(pool)
@@ -485,7 +497,9 @@ pub async fn mark_sent(pool: &SqlitePool, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub async fn mark_failed(pool: &SqlitePool, id: i64, next_at: i64) -> Result<()> {
+/// Counts an attempt before it is made, so a send whose result cannot be stored is not repeated
+/// before `next_at`.
+pub async fn start_attempt(pool: &SqlitePool, id: i64, next_at: i64) -> Result<()> {
     sqlx::query("UPDATE mail_outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?")
         .bind(next_at)
         .bind(id)
@@ -494,15 +508,20 @@ pub async fn mark_failed(pool: &SqlitePool, id: i64, next_at: i64) -> Result<()>
     Ok(())
 }
 
-/// Unsent rows that ran out of attempts.
-pub async fn dead_mail_count(pool: &SqlitePool) -> Result<i64> {
-    let n = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mail_outbox WHERE sent_at IS NULL AND attempts >= ?",
+/// Unsent rows that ran out of attempts, oldest first.
+pub async fn dead_mail(pool: &SqlitePool) -> Result<Vec<OutboxMail>> {
+    let rows = sqlx::query_as::<_, OutboxMail>(
+        "SELECT id, kind, recipient, payload, attempts FROM mail_outbox
+         WHERE sent_at IS NULL AND attempts >= ? ORDER BY id",
     )
     .bind(MAX_MAIL_ATTEMPTS)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(n)
+    Ok(rows)
+}
+
+pub async fn queue_mail(pool: &SqlitePool, m: &NewMail) -> Result<()> {
+    enqueue(&mut *pool.acquire().await?, m).await
 }
 
 #[cfg(test)]

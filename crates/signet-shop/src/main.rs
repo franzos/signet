@@ -37,6 +37,7 @@ async fn main() -> Result<()> {
         Some("provision-stripe") => provision::run(arg(2).as_deref()).await,
         Some("holds") => cli::holds(arg(2).as_deref()).await,
         Some("release") => cli::release(arg(2).as_deref()).await,
+        Some("resend") => cli::resend(arg(2).as_deref()).await,
         Some("dismiss") => cli::dismiss(arg(2).as_deref()).await,
         Some("reconcile") => cli::reconcile(arg(2).as_deref(), arg(3).as_deref()).await,
         Some("reissue") => cli::reissue().await,
@@ -61,7 +62,8 @@ fn print_help() {
          signet-shop [serve]                       Run the web server (default)\n  \
          signet-shop provision-stripe [--dry-run]  Create Stripe products/prices from the catalog (--dry-run: report only)\n  \
          signet-shop holds [--all]                 List open holds (--all: resolved too), dead mail and revoked licences\n  \
-         signet-shop release <session_id>          Issue the licence for a held, paid session\n  \
+         signet-shop release <session_id>          Issue the licence for a held or dismissed, paid session\n  \
+         signet-shop resend <session_id>           Mail the buyer's licence again\n  \
          signet-shop dismiss <id>                  Close an open hold without issuing a licence\n  \
          signet-shop reconcile --since YYYY-MM-DD  Fulfil paid Checkout Sessions created since the date (UTC)\n  \
          signet-shop reissue                       Re-sign every unrevoked v1 licence as v2 with its web key\n  \

@@ -18,6 +18,7 @@ anyhow = "1"
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
 tower-http = { version = "0.6", features = ["set-header"] }
+governor = { version = "0.10", default-features = false, features = ["std"] }
 tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
 askama = "0.16"
 include_dir = "0.7"
