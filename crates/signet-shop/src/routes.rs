@@ -331,26 +331,7 @@ async fn checkout(State(state): State<AppState>, Form(form): Form<CheckoutForm>)
     let Some(sku) = state.catalog.by_id(&form.sku) else {
         return (StatusCode::BAD_REQUEST, "unknown product").into_response();
     };
-    let success_url = format!(
-        "{}/success?session_id={{CHECKOUT_SESSION_ID}}",
-        state.cfg.base_url
-    );
-    let spec = CheckoutSpec {
-        mode: Mode::Payment,
-        line: Line::Price(sku.stripe_price_id.clone()),
-        success_url,
-        cancel_url: format!("{}/", state.cfg.base_url),
-        client_reference_id: None,
-        metadata: [("sku".to_string(), sku.id.clone())].into(),
-        customer: None,
-        customer_email: None,
-        collect_tax: state.catalog.tax.mode == catalog::TaxMode::Stripe,
-        // Stripe collects the email; the company becomes the license `customer`.
-        custom_fields: vec![CustomField {
-            key: "company".into(),
-            label: "Company name".into(),
-        }],
-    };
+    let spec = checkout_spec(&state, sku);
     let idem_key = format!("checkout:{}", uuid::Uuid::new_v4());
     match state.stripe.create_checkout(spec, &idem_key).await {
         Ok(session) => match session.url {
@@ -361,6 +342,33 @@ async fn checkout(State(state): State<AppState>, Form(form): Form<CheckoutForm>)
             tracing::error!("checkout create failed: {e:#}");
             (StatusCode::BAD_GATEWAY, "could not start checkout").into_response()
         }
+    }
+}
+
+fn checkout_spec(state: &AppState, sku: &catalog::Sku) -> CheckoutSpec {
+    CheckoutSpec {
+        mode: Mode::Payment,
+        line: Line::Price(sku.stripe_price_id.clone()),
+        success_url: format!(
+            "{}/success?session_id={{CHECKOUT_SESSION_ID}}",
+            state.cfg.base_url
+        ),
+        cancel_url: format!("{}/", state.cfg.base_url),
+        client_reference_id: None,
+        // What this buyer is charged; the catalog may change before the payment arrives.
+        metadata: [
+            ("sku".to_string(), sku.id.clone()),
+            ("amount_cents".to_string(), sku.amount_cents.to_string()),
+        ]
+        .into(),
+        customer: None,
+        customer_email: None,
+        collect_tax: state.catalog.tax.mode == catalog::TaxMode::Stripe,
+        // Stripe collects the email; the company becomes the license `customer`.
+        custom_fields: vec![CustomField {
+            key: "company".into(),
+            label: "Company name".into(),
+        }],
     }
 }
 
@@ -435,6 +443,16 @@ async fn success(
         Err(e) => {
             // Never log q.session_id: it is the bearer secret for this endpoint.
             tracing::error!("fulfill failed: {e:#}");
+            if fulfill::may_recover(&e) {
+                return page(&SuccessTemplate {
+                    pending: true,
+                    held: false,
+                    session_id: q.session_id,
+                    blob: String::new(),
+                    product: String::new(),
+                    chrome: ch,
+                });
+            }
             (StatusCode::INTERNAL_SERVER_ERROR, "fulfillment error").into_response()
         }
     }
@@ -475,6 +493,10 @@ async fn success_download(
         Err(e) => {
             // Never log q.session_id: it is the bearer secret for this endpoint.
             tracing::error!("license download failed: {e:#}");
+            if fulfill::may_recover(&e) {
+                return Redirect::to(&format!("/success?session_id={}", q.session_id))
+                    .into_response();
+            }
             (StatusCode::INTERNAL_SERVER_ERROR, "download error").into_response()
         }
     }
@@ -807,7 +829,7 @@ title = "Terms"
     async fn webhook_missing_sku_is_held_and_acknowledged() {
         let state = mailed(test_state().await);
         let mut session = crate::fulfill::tests::paid_session("cs_test_nosku", "acme-annual");
-        session.metadata.clear();
+        session.metadata.remove("sku");
         for _ in 0..2 {
             let resp = send(state.clone(), completed_webhook(&session)).await;
             assert_eq!(resp.status(), StatusCode::OK);
@@ -826,7 +848,11 @@ title = "Terms"
     async fn webhook_other_mode_event_is_held_both_ways() {
         for account_live in [false, true] {
             let mut state = mailed(test_state().await);
-            state.stripe = stripe_edge::Stripe::offline("signet", account_live);
+            state.stripe = crate::fulfill::tests::offline(if account_live {
+                "sk_live_offline"
+            } else {
+                "sk_test_offline"
+            });
             let mut session = crate::fulfill::tests::paid_session("cs_test_mode", "acme-annual");
             session.livemode = !account_live;
             let payload = stripe_edge::test_util::session_completed_json(&session);
@@ -880,7 +906,7 @@ title = "Terms"
     #[tokio::test]
     async fn webhook_hold_that_cannot_be_stored_is_retried() {
         let mut state = test_state().await;
-        state.stripe = stripe_edge::Stripe::offline("signet", true);
+        state.stripe = crate::fulfill::tests::offline("sk_live_offline");
         state.db.close().await;
         let session = crate::fulfill::tests::paid_session("cs_test_mode_db", "acme-annual");
         let payload = stripe_edge::test_util::session_completed_json(&session);
@@ -1076,7 +1102,7 @@ title = "Terms"
             (
                 "cs_test_disputed",
                 "pi_disputed",
-                "dispute:charge:ch_disputed",
+                "dispute:ch_disputed",
                 &[],
             ),
             (
@@ -1173,7 +1199,7 @@ title = "Terms"
             .await
             .unwrap()
             .expect("hold");
-        assert_eq!(hold.reason, "dispute:charge:ch_disputed");
+        assert_eq!(hold.reason, "dispute:ch_disputed");
     }
 
     #[tokio::test]
@@ -1246,5 +1272,46 @@ title = "Terms"
         )
         .await;
         assert!(body_string(resp).await.contains(r#"data-theme="system""#));
+    }
+    #[tokio::test]
+    async fn checkout_records_what_the_buyer_is_charged() {
+        let state = test_state().await;
+        let spec = checkout_spec(&state, &state.catalog.skus[0]);
+        assert_eq!(spec.metadata["amount_cents"], "49900");
+        assert_eq!(spec.metadata["sku"], "acme-annual");
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_shows_the_buyer_the_pending_page() {
+        let get = |path: &str| {
+            let uri = format!("{path}?session_id=cs_test_refused");
+            with_conn(Request::get(uri).body(Body::empty()).unwrap())
+        };
+        let resp = send(test_state().await, get("/success")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pending = body_string(resp).await;
+        assert!(!pending.contains("fulfillment error"), "{pending}");
+        let resp = send(test_state().await, get("/success/download")).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn webhook_answers_500_on_a_refused_key() {
+        let session = crate::fulfill::tests::paid_session("cs_test_refused", "acme-annual");
+        let payload = stripe_edge::test_util::session_completed_json(&session);
+        let sig = stripe_edge::test_util::sign(
+            &payload,
+            crate::fulfill::tests::WEBHOOK_SECRET,
+            chrono::Utc::now().timestamp(),
+        );
+        let req = Request::post("/webhook")
+            .header("stripe-signature", sig)
+            .body(Body::from(payload))
+            .unwrap();
+        let state = test_state().await;
+        let resp = send(state.clone(), req).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let holds = crate::db::list_holds(&state.db, true).await.unwrap();
+        assert!(holds.is_empty());
     }
 }

@@ -125,7 +125,7 @@ Once your SKUs have amounts and currencies, provision them in Stripe:
 
     signet-shop provision-stripe
 
-This creates or updates the Stripe products and one-time prices for each SKU and writes the resolved `stripe_price_id` back into `catalog.toml` (preserving your comments). It's idempotent: unchanged SKUs are left alone, and a changed amount archives the old price and writes a new one.
+This creates or updates the Stripe products and one-time prices for each SKU and writes the resolved `stripe_price_id` back into `catalog.toml` (preserving your comments). Each new id is written to the file at once. It's idempotent: unchanged SKUs are left alone, and a changed amount gets a new price. The old price stays active, because the running shop sells it until it is deployed with the new catalog: the command ends with the list of prices to archive in Stripe after that deploy.
 
     signet-shop provision-stripe --dry-run
 
@@ -138,10 +138,12 @@ Prints the same table without changing anything: per SKU, `ok` for a price that 
 - Checkout Sessions: write
 - Products: write
 - Prices: write
-- Charges: read
-- Balance: read
+- Charges and refunds: read
+- Disputes: read
 
-At startup the shop reads the account's balance once to learn whether the key belongs to live or test mode; every session's mode is compared against that.
+The running shop needs only read access to Products and Prices; `provision-stripe` writes them.
+
+Live or test mode comes from the key's prefix (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`), and every session's mode is compared against that. The shop refuses to start with any other key, and with a live key when `BASE_URL` is not `https://`. It makes no Stripe call at startup, so it starts and serves sold licenses while Stripe is unreachable. The daily reconcile checks the catalog's prices and logs an archived or unknown one as an error.
 
 #### Webhook endpoint
 
@@ -153,6 +155,9 @@ Create the endpoint through the API or the Stripe CLI, pointing at `BASE_URL/web
 - `checkout.session.expired`
 - `charge.refunded`
 - `charge.dispute.created`
+- `charge.dispute.closed`
+- `charge.dispute.funds_withdrawn`
+- `charge.dispute.funds_reinstated`
 
 Through the API, with a secret key:
 
@@ -165,21 +170,42 @@ Through the API, with a secret key:
       -d "enabled_events[]=checkout.session.async_payment_failed" \
       -d "enabled_events[]=checkout.session.expired" \
       -d "enabled_events[]=charge.refunded" \
-      -d "enabled_events[]=charge.dispute.created"
+      -d "enabled_events[]=charge.dispute.created" \
+      -d "enabled_events[]=charge.dispute.closed" \
+      -d "enabled_events[]=charge.dispute.funds_withdrawn" \
+      -d "enabled_events[]=charge.dispute.funds_reinstated"
 
 The response's `secret` (`whsec_...`) is `STRIPE_WEBHOOK_SECRET`. The shop refuses to start when it is empty or doesn't start with `whsec_`.
 
 A signed event the shop can't process is answered 200, since Stripe would redeliver it for days and fail the same way, and held under `event:<event id>` (or `event:unknown` when the payload has no id) with reason `event_rejected:<event type>:<error>` and a hold notice. That covers an event whose live/test mode differs from the key's, which means the endpoint and `STRIPE_API_KEY` belong to different modes, and a payload that doesn't parse, usually an endpoint not pinned to the version above. Fix the endpoint, run `reconcile` for any sale it missed, then `dismiss` the hold.
 
+A key Stripe refuses (401 or 403) is not held: the event is answered 500 and Stripe redelivers it, the buyer sees the pending page, and the reconcile stops with an error. The reconcile opens one hold, `stripe:key`, with a notice, and closes it after a run that works. Fix the key or its permissions; the next reconcile applies what was missed.
+
 #### Fulfillment and holds
 
 On a completed checkout the shop mints the license with that category's web key and stores it, keyed on the Stripe session id. The webhook and the success page run the same fulfillment, so a license is issued once whichever arrives first.
 
-Before minting it checks the payment: the session's live/test mode must match the account, and the amount and currency must match the SKU. The webhook fulfils the session as read back from Stripe, not the event payload; a session Stripe doesn't return is held with reason `lookup_failed:session`. A paid session that fails a check, names an unknown SKU, has no signing key, or whose charge can't be read from Stripe (reason `lookup_failed`) is held instead: a row in the `holds` table, a notice to the operator address when mail is configured, and a "your payment is being checked" page for the buyer. A held session is never retried automatically; it waits for `release` or `dismiss`.
+Before minting it checks the payment: the session must carry this shop's service tag, its live/test mode must match the key, and it must have paid at least the amount recorded on it at checkout (the SKU's current amount when it has none) in the SKU's currency. The webhook fulfils the session as read back from Stripe, not the event payload; a session Stripe doesn't return is held with reason `lookup_failed:session`. A paid session that fails a check, names an unknown SKU, has no signing key, or whose charge can't be read from Stripe (reason `lookup_failed`) is held instead: a row in the `holds` table, a notice to the operator address when mail is configured, and a "your payment is being checked" page for the buyer. A held session waits for `release` or `dismiss`; only a `lookup_failed` hold is tried again by the reconcile.
 
-Before minting the shop also reads the payment's latest charge. A refunded or disputed payment is held instead of minted, with reason `refund:<charge id>` or `dispute:charge:<charge id>` and no hold notice, and `release` refuses it.
+Before minting the shop also reads the payment's latest charge. A refunded or disputed payment is held instead of minted, with reason `refund:<charge id>` or `dispute:<charge id>` and no hold notice, and `release` refuses it.
 
-A full refund (`charge.refunded`) or a dispute (`charge.dispute.created`) marks the session's license revoked, recording the refund's charge id or the dispute id and the time. A partial refund keeps the license. The license blob verifies offline, so revocation is a record for you to act on, not a remote switch; the shop itself stops handing it out: the success page shows the "being checked" page instead, the download redirects there, and license mail or a sale notice not yet sent is dropped. A refund or dispute on a held session is written onto the hold, and `release` then refuses it. A refund or dispute whose charge Stripe refuses to look up is held under `charge:<charge id>` instead of a session id, with reason `lookup_failed:permanent`, and a hold notice goes to the operator. A refund or dispute of a charge with no Checkout Session is not a sale of this shop and is acknowledged without a hold.
+#### Refunds and disputes
+
+Every refund and dispute event, and the reconcile, makes the shop read the charge and move the sale to what Stripe reports:
+
+| Stripe reports | The license |
+| --- | --- |
+| full refund | revoked, for good |
+| partial refund | kept |
+| dispute open or lost | revoked |
+| dispute won | reinstated, unless it was refunded as well |
+| inquiry (the bank asks, no money moved) | kept |
+
+A revocation records its reason (`refund:<charge id>` or `dispute:<charge id>`) and the time. The operator address gets one mail when a license is revoked and one when it is reinstated. The license blob verifies offline, so revocation is a record for you to act on, not a remote switch; the shop itself stops handing it out: the success page shows the "being checked" page instead, the download redirects there, and license mail or a sale notice not yet sent is dropped.
+
+A dispute or inquiry you can still answer is a notice in `holds`, under `dispute:<dispute id>` or `inquiry:<dispute id>`, with one mail. Answer it in the Stripe Dashboard before its deadline. The notice closes on its own when the dispute is decided, and it never comes back.
+
+A refund or dispute on a held session is written onto the hold, and `release` then refuses it. After the dispute is won the hold's reason becomes `dispute_over:<charge id>`, a notice goes out, and `release` accepts it; if the sale also fails another check, the first `release` names it and stops, and a second one goes through. A refund or dispute whose charge Stripe refuses to look up is held under `charge:<charge id>` instead of a session id, with reason `lookup_failed:permanent`, and a hold notice goes to the operator. A refund or dispute of a charge with no Checkout Session is not a sale of this shop and is acknowledged without a hold.
 
 #### Mail outbox
 
@@ -191,7 +217,7 @@ These read the same environment as `serve`, and each one applies pending databas
 
     signet-shop holds [--all]
 
-Lists open holds (with `--all`, resolved ones too) with their age, session id (or `charge:<charge id>`, `event:<event id>`) and reason, the number of dead outbox rows, and every revoked license with its revocation time, session id and reason.
+Lists open holds (with `--all`, resolved ones too) with their age, session id (or `charge:<charge id>`, `event:<event id>`, `dispute:<dispute id>`, `inquiry:<dispute id>`) and reason, the number of dead outbox rows, and every revoked license with its revocation time, session id and reason.
 
     signet-shop release <session_id>
 
@@ -199,11 +225,11 @@ Issues the license for a held session after you have checked it. The session mus
 
     signet-shop dismiss <id>
 
-Closes any open hold without issuing a license: a session you have refunded or decided not to fulfil, a `charge:` hold, or an `event:` hold. It mints nothing and contacts no one. A `charge:` hold records a refund or dispute that could not be matched to a sale, so before closing it find the charge in Stripe and revoke any matching license by hand. The hold stays in `holds --all` as resolved. If the same session fails again later for the same reason (the buyer reloads the success page, a webhook is redelivered, `reconcile` runs), it stays dismissed; a different failure reopens it with the new reason and a new hold notice, and one that now passes every check is fulfilled.
+Closes any open hold without issuing a license: a session you have refunded or decided not to fulfil, a `charge:` hold, or an `event:` hold. It mints nothing and contacts no one. A `charge:` hold records a refund or dispute that could not be matched to a sale, so before closing it find the charge in Stripe and revoke any matching license by hand. The hold stays in `holds --all` as resolved. A dismissed sale stays closed: a reload of the success page, a redelivered webhook, a refund or `reconcile` changes nothing.
 
     signet-shop reconcile --since YYYY-MM-DD
 
-Lists the account's paid Checkout Sessions created since midnight UTC of that date and runs each through the webhook's fulfillment, then prints how many were fulfilled, already present, held (a revoked license counts as held), or failed. The list leaves out sessions tagged for another service. It prints no session ids, and exits non-zero when any session failed. Running it twice is harmless. The server does the same at startup and daily for sessions created in the last three days, except that it leaves dismissed sales alone, so run it by hand only after a longer webhook outage.
+Lists the account's paid Checkout Sessions created since midnight UTC of that date and runs each through the webhook's fulfillment, then does the same for every charge refunded in the last 30 days or disputed in the last 120, or since that date if it is earlier. It prints how many sales were fulfilled, already present, held (a revoked license counts as held), how many refunds and disputes were checked, and how many items failed. Only sessions with this shop's tag count, and dismissed sales without a license are left alone. It prints no session ids, and exits non-zero when anything failed or Stripe refused the key. Running it twice is harmless. The server does the same at startup and daily for sessions created in the last 30 days, or an hour later after a failed run, and logs the number of open holds after each run, so run it by hand only after a longer webhook outage.
 
     signet-shop reissue
 
@@ -223,7 +249,7 @@ Several apps can share one Stripe account. Each tags its Checkout Sessions with 
 
 #### Idempotency
 
-There is no `webhook_events` table. Every effect is idempotent on its own unique key: a license on its session id, a hold on its session id (or `charge:`/`event:` id), and a revocation on the `revoked_at IS NULL` guard, which keeps the first reason. A replayed or duplicated event finds the effect already in place and changes nothing. A session that already has a license gets no hold: a refund or dispute revokes the license instead, and any other failure is skipped.
+There is no `webhook_events` table. Every effect is idempotent on its own unique key: a license on its session id, a hold on its session id (or `charge:`/`event:` id), and a revocation on the `revoked_at IS NULL` guard, which keeps the first reason. A dispute that is won clears its own revocation, never a refund's. A replayed or duplicated event finds the effect already in place and changes nothing. A session that already has a license gets no hold: a refund or dispute revokes the license instead, and any other failure is skipped.
 
 ### Tax
 

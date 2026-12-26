@@ -22,9 +22,7 @@ pub async fn run(flag: Option<&str>) -> Result<()> {
     };
     let api_key =
         std::env::var("STRIPE_API_KEY").context("set STRIPE_API_KEY to provision Stripe")?;
-    let stripe = Stripe::connect(&api_key, crate::STRIPE_SERVICE)
-        .await
-        .context("connect to Stripe")?;
+    let stripe = Stripe::new(&api_key, crate::STRIPE_SERVICE).context("STRIPE_API_KEY")?;
 
     let path = catalog::default_path();
     let mut text = std::fs::read_to_string(&path)
@@ -50,6 +48,7 @@ pub async fn run(flag: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut changed = false;
+    let mut superseded = Vec::new();
     for sku in &cat.skus {
         let change = stripe
             .ensure_price(price_spec(sku))
@@ -66,21 +65,36 @@ pub async fn run(flag: Option<&str>) -> Result<()> {
             }
             PriceChange::Superseded { old, new } => {
                 println!("{:<32} {:<8} {} (was {})", sku.id, "updated", new, old);
+                superseded.push(old);
                 new
             }
         };
         text = stripe_edge::set_toml_field(&text, "sku", &sku.id, "stripe_price_id", &new)
             .with_context(|| format!("write price id for {}", sku.id))?;
+        // At once: a later SKU that fails must not lose this one's id.
+        std::fs::write(&path, &text)
+            .with_context(|| format!("write catalog {}", path.display()))?;
         changed = true;
     }
 
     if changed {
-        std::fs::write(&path, text).with_context(|| format!("write catalog {}", path.display()))?;
         println!("\nWrote resolved price ids to {}.", path.display());
     } else {
         println!("\nNo changes: {} already matches Stripe.", path.display());
     }
+    print!("{}", archive_note(&superseded));
     Ok(())
+}
+
+/// The running shop sells the old prices until it is deployed with the new catalog.
+fn archive_note(superseded: &[String]) -> String {
+    if superseded.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nOnce the shop runs with this catalog, archive in Stripe:\n  {}\n",
+        superseded.join("\n  ")
+    )
 }
 
 /// One dry-run row, labelled like the write run's statuses.
@@ -145,6 +159,16 @@ mod tests {
                 }
             ),
             format!("updated new price on {id}, reactivated (replaces price_old)")
+        );
+    }
+
+    #[test]
+    fn the_archive_note_lists_what_to_archive_after_the_deploy() {
+        assert_eq!(super::archive_note(&[]), "");
+        let note = super::archive_note(&["price_a".into(), "price_b".into()]);
+        assert!(
+            note.ends_with("archive in Stripe:\n  price_a\n  price_b\n"),
+            "{note}"
         );
     }
 

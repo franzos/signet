@@ -67,22 +67,27 @@ fn live_charge<'a>(
 }
 
 impl AppState {
-    /// Load the catalog and signing keys, open and migrate the database, connect
-    /// to Stripe and build the mail service.
+    /// Load the catalog and signing keys, open and migrate the database, and build the Stripe
+    /// client and the mail service. Makes no Stripe call, so sold licences stay downloadable
+    /// while Stripe is unreachable.
     pub async fn build(cfg: AppConfig) -> Result<Self> {
         let catalog_path = crate::catalog::default_path();
         let catalog = crate::catalog::load(&catalog_path)?;
         catalog.ensure_provisioned()?;
         let signing = load_signing_keys(&cfg, &catalog)?;
         let db = crate::db::connect(&cfg.database_url).await?;
-        let stripe = stripe_edge::Stripe::connect(&cfg.stripe_api_key, crate::STRIPE_SERVICE)
-            .await
-            .context("connect to Stripe")?;
-        tracing::info!(livemode = stripe.livemode(), "connected to Stripe");
+        let stripe = stripe_edge::Stripe::new(&cfg.stripe_api_key, crate::STRIPE_SERVICE)
+            .context("STRIPE_API_KEY")?;
+        cfg.require_https(stripe.livemode())?;
+        tracing::info!(livemode = stripe.livemode(), "Stripe key read");
         let mail = match EmailConfig::load(&catalog_path, &|k| std::env::var(k).ok())? {
-            Some(ec) if ec.enabled => Some(Arc::new(
-                MailService::from_config(ec).context("build mail service")?,
-            )),
+            Some(ec) if ec.enabled => {
+                let mail = MailService::from_config(ec).context("build mail service")?;
+                if mail.operator_address().is_none() {
+                    tracing::warn!("no operator address is set; holds reach the log only");
+                }
+                Some(Arc::new(mail))
+            }
             Some(_) => {
                 tracing::info!("email is configured but disabled (enabled = false)");
                 None

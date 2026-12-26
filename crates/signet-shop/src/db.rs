@@ -237,10 +237,11 @@ async fn enqueue(conn: &mut SqliteConnection, m: &NewMail) -> Result<()> {
     Ok(())
 }
 
-/// Record a hold for a session, or reopen a closed one for a different reason,
-/// queueing `notify` only then. When the session already has a licence no hold
-/// is written; a refund or dispute reason revokes that licence instead. Returns
-/// whether a hold was written or a licence revoked.
+/// Record a hold for a session, reopen a closed one for a different reason, or
+/// replace the reason of an open one whose lookup had failed. When the session
+/// already has a licence no hold is written; a refund or dispute reason revokes
+/// that licence instead. Returns whether a hold was written or a licence
+/// revoked; `notify` is queued only then.
 pub async fn insert_hold(
     pool: &SqlitePool,
     session_id: &str,
@@ -253,7 +254,8 @@ pub async fn insert_hold(
          SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM licenses WHERE stripe_session_id = ?1)
          ON CONFLICT(session_id) DO UPDATE
            SET reason = excluded.reason, created_at = strftime('%s','now'), resolved_at = NULL
-           WHERE holds.resolved_at IS NOT NULL AND holds.reason <> excluded.reason",
+           WHERE (holds.resolved_at IS NOT NULL OR holds.reason LIKE 'lookup_failed%')
+             AND holds.reason <> excluded.reason",
     )
     .bind(session_id)
     .bind(reason)
@@ -261,16 +263,72 @@ pub async fn insert_hold(
     .await?
     .rows_affected()
         == 1;
-    let recorded = if held {
-        if let Some(m) = notify {
-            enqueue(&mut tx, &m).await?;
-        }
-        true
-    } else if is_reversed(reason) {
-        revoke(&mut tx, session_id, reason).await?
-    } else {
-        false
-    };
+    let recorded = held || (is_reversed(reason) && revoke(&mut tx, session_id, reason).await?);
+    if let Some(m) = notify.filter(|_| recorded) {
+        enqueue(&mut tx, &m).await?;
+    }
+    tx.commit().await?;
+    Ok(recorded)
+}
+
+/// Undo what a dispute did to a sale: reinstate its licence and queue `reinstated`, or make its
+/// open hold one that `release_hold` accepts and queue `releasable`. A refund stays. Returns
+/// whether anything changed.
+pub async fn clear_dispute(
+    pool: &SqlitePool,
+    session_id: &str,
+    reinstated: Option<NewMail>,
+    releasable: Option<NewMail>,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let licence = sqlx::query(
+        "UPDATE licenses SET revoked_at = NULL, revoked_reason = NULL
+         WHERE stripe_session_id = ? AND revoked_reason LIKE 'dispute:%'",
+    )
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    let hold = sqlx::query(
+        "UPDATE holds SET reason = 'dispute_over:' || substr(reason, length('dispute:') + 1)
+         WHERE session_id = ? AND resolved_at IS NULL AND reason LIKE 'dispute:%'",
+    )
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    for m in [reinstated.filter(|_| licence), releasable.filter(|_| hold)]
+        .into_iter()
+        .flatten()
+    {
+        enqueue(&mut tx, &m).await?;
+    }
+    tx.commit().await?;
+    Ok(licence || hold)
+}
+
+/// Record a notice under its own id, once ever: a resolved one does not come back.
+pub async fn notice_once(
+    pool: &SqlitePool,
+    id: &str,
+    reason: &str,
+    notify: Option<NewMail>,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let recorded = sqlx::query(
+        "INSERT INTO holds (session_id, reason) VALUES (?, ?) ON CONFLICT(session_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if let Some(m) = notify.filter(|_| recorded) {
+        enqueue(&mut tx, &m).await?;
+    }
     tx.commit().await?;
     Ok(recorded)
 }
@@ -284,6 +342,28 @@ pub async fn open_hold(pool: &SqlitePool, session_id: &str) -> Result<Option<Hol
     .fetch_optional(pool)
     .await?;
     Ok(row)
+}
+
+/// Whether the operator closed the session's hold without a licence. A released sale has one.
+pub async fn is_dismissed(pool: &SqlitePool, session_id: &str) -> Result<bool> {
+    let dismissed = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM holds WHERE session_id = ?1 AND resolved_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM licenses WHERE stripe_session_id = ?1)",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(dismissed)
+}
+
+/// Replace an open hold's reason.
+pub async fn set_hold_reason(pool: &SqlitePool, session_id: &str, reason: &str) -> Result<()> {
+    sqlx::query("UPDATE holds SET reason = ? WHERE session_id = ? AND resolved_at IS NULL")
+        .bind(reason)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Resolve an open hold without a licence. Returns whether one was open.

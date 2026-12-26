@@ -369,6 +369,23 @@ impl MailService {
                  key, run `signet-shop reconcile` for any sale it missed, and close the hold \
                  with `signet-shop dismiss {session_id}`.\n"
             )
+        } else if let Some(dispute_id) = session_id
+            .strip_prefix("dispute:")
+            .or_else(|| session_id.strip_prefix("inquiry:"))
+        {
+            format!(
+                "A buyer's bank has questions about a payment.\n\n\
+                 Dispute: {dispute_id}\n\
+                 State:   {reason}\n\n\
+                 Answer it in the Stripe Dashboard before its deadline. The notice closes on its \
+                 own once the dispute is decided.\n"
+            )
+        } else if let Some(change) = reason.strip_prefix("licence ") {
+            format!(
+                "The license of a sale has changed.\n\n\
+                 Session: {session_id}\n\
+                 License: {change}\n"
+            )
         } else {
             format!(
                 "A paid checkout session was held and no license was issued.\n\n\

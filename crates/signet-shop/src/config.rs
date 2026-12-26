@@ -55,6 +55,16 @@ impl AppConfig {
     }
 }
 
+impl AppConfig {
+    /// The session id in the return URL is the buyer's secret; `http://localhost` is for test keys.
+    pub fn require_https(&self, livemode: bool) -> Result<()> {
+        if livemode && !self.base_url.starts_with("https://") {
+            return Err(anyhow!("BASE_URL must be https:// with a live Stripe key"));
+        }
+        Ok(())
+    }
+}
+
 fn validate_webhook_secret(secret: String) -> Result<String> {
     if secret.len() > "whsec_".len() && secret.starts_with("whsec_") {
         return Ok(secret);
@@ -102,6 +112,13 @@ mod tests {
         assert_eq!(cfg.base_url, "https://buy.example");
         assert_eq!(cfg.keys_dir.to_str().unwrap(), "./keys");
         assert_eq!(cfg.bind_addr, "127.0.0.1:8080");
+        assert!(cfg.require_https(true).is_ok());
+        let local = AppConfig {
+            base_url: "http://localhost:8080".into(),
+            ..cfg
+        };
+        assert!(local.require_https(false).is_ok());
+        assert!(local.require_https(true).is_err());
     }
 
     #[test]

@@ -12,6 +12,7 @@ use stripe_edge::SessionInfo;
 use crate::catalog::Catalog;
 use crate::config::AppConfig;
 use crate::db::{self, StoredLicense};
+use crate::events;
 use crate::fulfill::{self, FulfillOutcome, Payment};
 use crate::outbox;
 use crate::state::AppState;
@@ -123,18 +124,22 @@ async fn dismiss_hold(pool: &SqlitePool, id: &str) -> Result<String> {
     if !db::resolve_hold(pool, id).await? {
         bail!("no open hold for {id}");
     }
-    Ok(if id.starts_with("charge:") {
-        format!(
-            "hold {id} closed: it recorded a refund or dispute that could not be matched to a \
+    Ok(
+        if id.starts_with("dispute:") || id.starts_with("inquiry:") {
+            format!("notice {id} closed; the dispute itself is answered in the Stripe Dashboard")
+        } else if id.starts_with("charge:") {
+            format!(
+                "hold {id} closed: it recorded a refund or dispute that could not be matched to a \
              sale; check the charge in Stripe and revoke any licence by hand"
-        )
-    } else {
-        format!("hold {id} closed without a licence")
-    })
+            )
+        } else {
+            format!("hold {id} closed without a licence")
+        },
+    )
 }
 
-/// Errors unless the session has an open hold that records no refund or dispute.
-async fn releasable(state: &AppState, session_id: &str) -> Result<()> {
+/// The session's open hold; an error without one or when it records a refund or dispute.
+async fn releasable(state: &AppState, session_id: &str) -> Result<db::Hold> {
     let hold = db::open_hold(&state.db, session_id)
         .await?
         .ok_or_else(|| anyhow!("no open hold for {session_id}"))?;
@@ -144,13 +149,16 @@ async fn releasable(state: &AppState, session_id: &str) -> Result<()> {
             hold.reason
         );
     }
-    Ok(())
+    Ok(hold)
 }
 
 /// Mints the licence for a held, paid session without the economics check,
 /// resolving the hold and queueing its mail in one transaction.
 pub(crate) async fn release_paid(state: &AppState, session: &SessionInfo) -> Result<StoredLicense> {
-    releasable(state, &session.id).await?;
+    let hold = releasable(state, &session.id).await?;
+    if !fulfill::is_ours(session) {
+        bail!("session {} does not carry this shop's tag", session.id);
+    }
     if !session.paid {
         bail!("session {} is not paid", session.id);
     }
@@ -167,6 +175,16 @@ pub(crate) async fn release_paid(state: &AppState, session: &SessionInfo) -> Res
             "could not read the charge for {} from Stripe; see the log",
             session.id
         ),
+    }
+    // The dispute replaced whatever the sale was held for, so that gets its say first.
+    if hold.reason.starts_with("dispute_over:") {
+        if let Err(reason) = fulfill::prepare(state, session, false) {
+            db::set_hold_reason(&state.db, &session.id, &reason.to_string()).await?;
+            bail!(
+                "{} was also held for {reason}; run the command again to release it anyway",
+                session.id
+            );
+        }
     }
     let rec = fulfill::prepare(state, session, true)
         .map_err(|reason| anyhow!("cannot issue a licence for {}: {reason}", session.id))?;
@@ -191,23 +209,19 @@ pub async fn reconcile(flag: Option<&str>, date: Option<&str>) -> Result<()> {
         .and_utc()
         .timestamp();
     let state = AppState::build(AppConfig::from_env()?).await?;
-    let sessions = state
-        .stripe
-        .paid_sessions_since(since)
+    let t = run_reconcile(&state, since)
         .await
-        .context("list paid Checkout Sessions")?;
-    let t = reconcile_sessions(&state, &sessions).await;
+        .context("list sales and reversals")?;
     println!(
-        "Paid sessions since {date}: {}\n  fulfilled:       {}\n  already present: {}\n  \
-         held:            {}\n  errors:          {}",
-        sessions.len(),
-        t.fulfilled,
-        t.present,
-        t.held,
-        t.errors
+        "Paid sessions since {date}:\n  fulfilled:       {}\n  already present: {}\n  \
+         held:            {}\nRefunds and disputes checked: {}\nErrors: {}",
+        t.fulfilled, t.present, t.held, t.reversals, t.errors
     );
+    if t.refused {
+        bail!("Stripe refused the key; the run stopped");
+    }
     if t.errors > 0 {
-        bail!("{} session(s) failed; see the log", t.errors);
+        bail!("{} item(s) failed; see the log", t.errors);
     }
     Ok(())
 }
@@ -331,42 +345,113 @@ struct Tally {
     fulfilled: usize,
     present: usize,
     held: usize,
+    /// Refunded or disputed charges checked, other services' included.
+    reversals: usize,
     errors: usize,
+    /// Stripe refused the key, which ends the run.
+    refused: bool,
 }
+
+impl Tally {
+    fn failed(&mut self, what: &str, e: &anyhow::Error) {
+        tracing::error!("reconcile: {what} failed: {e:#}");
+        self.errors += 1;
+        self.refused |= e
+            .downcast_ref::<stripe_edge::Error>()
+            .is_some_and(stripe_edge::Error::key_refused);
+    }
+}
+
+/// The hold a refused key opens.
+const KEY_HOLD: &str = "stripe:key";
 
 const RECONCILE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const RECONCILE_RETRY: Duration = Duration::from_secs(60 * 60);
-/// By creation: a session can be paid a day later, and one daily run can fail.
-const RECONCILE_LOOKBACK: chrono::Duration = chrono::Duration::days(3);
+/// Sessions and refunds, by creation. Outlasts Stripe's retries and slow payment methods.
+const RECONCILE_LOOKBACK: chrono::Duration = chrono::Duration::days(30);
+/// A buyer can dispute a payment for 120 days.
+const DISPUTE_LOOKBACK: chrono::Duration = chrono::Duration::days(120);
 
-/// Fulfils recent paid sessions no webhook delivered: at startup, then daily, or an hour after a
-/// run with errors. A sale whose hold was dismissed is left alone.
+/// Applies what no webhook delivered: at startup, then daily, or an hour after a run with errors.
 pub async fn reconcile_loop(state: AppState) {
     loop {
+        check_prices(&state).await;
         let since = (Utc::now() - RECONCILE_LOOKBACK).timestamp();
-        let listed = async {
-            let sessions = state.stripe.paid_sessions_since(since).await?;
-            without_resolved_holds(&state.db, sessions).await
-        };
-        let ok = match listed.await {
-            Ok(sessions) => {
-                let t = reconcile_sessions(&state, &sessions).await;
-                tracing::info!(
-                    fulfilled = t.fulfilled,
-                    present = t.present,
-                    held = t.held,
-                    errors = t.errors,
-                    "reconciled paid sessions"
-                );
-                t.errors == 0
+        let t = run_reconcile(&state, since).await.unwrap_or_else(|e| {
+            let mut t = Tally::default();
+            t.failed("listing paid sessions", &e);
+            t
+        });
+        tracing::info!(
+            fulfilled = t.fulfilled,
+            present = t.present,
+            held = t.held,
+            reversals = t.reversals,
+            errors = t.errors,
+            "reconciled"
+        );
+        if t.refused || t.errors == 0 {
+            if let Err(e) = note_key(&state, t.refused).await {
+                tracing::error!("key notice not updated: {e:#}");
             }
-            Err(e) => {
-                tracing::error!("reconcile: listing paid sessions failed: {e:#}");
-                false
-            }
-        };
+        }
+        let ok = t.errors == 0;
+        match db::list_holds(&state.db, false).await {
+            Ok(open) if open.is_empty() => {}
+            Ok(open) => tracing::error!(open = open.len(), "holds wait for the operator"),
+            Err(e) => tracing::error!("open holds not counted: {e:#}"),
+        }
         tokio::time::sleep(if ok { RECONCILE_EVERY } else { RECONCILE_RETRY }).await;
     }
+}
+
+/// The shop starts without asking Stripe about its prices, so a bad one is reported here.
+async fn check_prices(state: &AppState) {
+    let ids: Vec<String> = state
+        .catalog
+        .skus
+        .iter()
+        .map(|s| s.stripe_price_id.clone())
+        .collect();
+    match state.stripe.inactive_prices(&ids).await {
+        Ok(bad) if bad.is_empty() => {}
+        Ok(bad) => tracing::error!(?bad, "catalog prices are archived or unknown in Stripe"),
+        Err(e) => tracing::warn!("catalog prices not checked: {e}"),
+    }
+}
+
+/// Fulfils the paid sessions created since `since`, then moves the sales behind refunds and
+/// disputes to what Stripe reports. An earlier `since` widens their windows: it names an outage.
+async fn run_reconcile(state: &AppState, since: i64) -> Result<Tally> {
+    let sessions = state.stripe.paid_sessions_since(since).await?;
+    let sessions = without_resolved_holds(&state.db, sessions).await?;
+    let mut t = reconcile_sessions(state, &sessions).await;
+    if t.refused {
+        return Ok(t);
+    }
+    let start = |lookback: chrono::Duration| (Utc::now() - lookback).timestamp().min(since);
+    let listed = state
+        .stripe
+        .reversed_charges_since(start(RECONCILE_LOOKBACK), start(DISPUTE_LOOKBACK));
+    match listed.await {
+        Ok(charges) => reconcile_charges(state, &charges, &mut t).await,
+        Err(e) => t.failed("listing refunds and disputes", &e.into()),
+    }
+    Ok(t)
+}
+
+/// A refused key records nothing per sale, so the operator hears about the key itself. The date
+/// lets the notice open again for a later refusal.
+async fn note_key(state: &AppState, refused: bool) -> Result<()> {
+    if refused {
+        let reason = format!("stripe refused the key, {}", Utc::now().date_naive());
+        if db::open_hold(&state.db, KEY_HOLD).await?.is_none() {
+            events::hold(state, KEY_HOLD, &reason).await?;
+        }
+    } else {
+        db::resolve_hold(&state.db, KEY_HOLD).await?;
+    }
+    Ok(())
 }
 
 /// Drops the sessions whose hold was dismissed or released.
@@ -383,10 +468,10 @@ async fn without_resolved_holds(
     Ok(sessions)
 }
 
-/// Runs each paid session through the webhook's fulfil path.
+/// Runs each paid session of this shop through the webhook's fulfil path.
 async fn reconcile_sessions(state: &AppState, sessions: &[SessionInfo]) -> Tally {
     let mut t = Tally::default();
-    for s in sessions {
+    for s in sessions.iter().filter(|s| fulfill::is_ours(s)) {
         match fulfill::fulfill_paid_session(state, s).await {
             Ok(FulfillOutcome::Ready { inserted: true, .. }) => t.fulfilled += 1,
             Ok(FulfillOutcome::Ready {
@@ -397,19 +482,35 @@ async fn reconcile_sessions(state: &AppState, sessions: &[SessionInfo]) -> Tally
                 tracing::error!("reconcile: paid session not fulfilled");
                 t.errors += 1;
             }
-            Err(e) => {
-                tracing::error!("reconcile: fulfil failed: {e:#}");
-                t.errors += 1;
-            }
+            Err(e) => t.failed("fulfil", &e),
+        }
+        if t.refused {
+            break;
         }
     }
     t
 }
 
+/// Runs each refunded or disputed charge through the webhook's path.
+async fn reconcile_charges(state: &AppState, charges: &[String], t: &mut Tally) {
+    for id in charges {
+        if t.refused {
+            break;
+        }
+        t.reversals += 1;
+        if let Err(e) = events::charge_reversed(state, id).await {
+            t.failed("reversal", &e);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::fulfill::tests::{paid_session, stubbed_state, test_state};
+    use crate::events::tests::{charge_lookup, notices, stub_charge};
+    use crate::fulfill::tests::{charge_info, paid_session, stubbed_state, test_state};
+    use crate::outbox::tests::{with_mail, TestMailer};
+    use stripe_edge::DisputeState;
 
     const SKU: &str = "acme-business-annual";
 
@@ -431,7 +532,7 @@ pub(crate) mod tests {
                 fulfilled: 2,
                 present: 1,
                 held: 1,
-                errors: 0
+                ..Tally::default()
             }
         );
 
@@ -454,6 +555,99 @@ pub(crate) mod tests {
                 ..Tally::default()
             }
         );
+    }
+
+    /// Sold long ago, so no session listed today leads to it.
+    #[tokio::test]
+    async fn reconcile_revokes_and_reinstates_an_old_sale() {
+        let mut state = with_mail(test_state().await, &TestMailer::default());
+        state.lookups.charge = charge_lookup;
+        let s = paid_session("cs_old_sale", SKU);
+        fulfill::fulfill_paid_session(&state, &s).await.unwrap();
+        let mut mails = vec![];
+        for (dispute, revoked) in [
+            (DisputeState::Open, true),
+            (DisputeState::Over, false),
+            (DisputeState::Over, false),
+        ] {
+            stub_charge(&s, [charge_info("ch_old_sale", 0, &[("du_old", dispute)])]);
+            let mut t = Tally::default();
+            let ids = ["ch_old_sale".to_string(), "ch_somebody_elses".to_string()];
+            reconcile_charges(&state, &ids, &mut t).await;
+            assert_eq!((t.reversals, t.errors), (2, 0));
+            let lic = db::get_by_session(&state.db, &s.id).await.unwrap().unwrap();
+            assert_eq!(lic.revoked_at.is_some(), revoked);
+            mails.push(notices(&state).await);
+        }
+        assert_eq!(
+            mails,
+            [2, 3, 3],
+            "revoked and disputed, reinstated, nothing to do"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_opens_one_notice_until_it_works() {
+        let state = with_mail(test_state().await, &TestMailer::default());
+        note_key(&state, true).await.unwrap();
+        note_key(&state, true).await.unwrap();
+        assert_eq!(notices(&state).await, 1);
+        assert!(db::open_hold(&state.db, KEY_HOLD).await.unwrap().is_some());
+        note_key(&state, false).await.unwrap();
+        assert!(db::open_hold(&state.db, KEY_HOLD).await.unwrap().is_none());
+    }
+
+    /// The dispute overwrote the underpayment; the first release brings it back.
+    #[tokio::test]
+    async fn a_release_after_a_won_dispute_names_what_else_was_wrong() {
+        let state = test_state().await;
+        let mut s = paid_session("cs_under_and_disputed", SKU);
+        s.amount_total = Some(1);
+        db::insert_hold(&state.db, &s.id, "dispute_over:ch_1", None)
+            .await
+            .unwrap();
+        let err = release_paid(&state, &s).await.unwrap_err();
+        assert!(err.to_string().contains("amount 1 is below"), "{err:#}");
+        release_paid(&state, &s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_retries_a_failed_lookup() {
+        let state = stubbed_state().await;
+        let mut s = paid_session("cs_failed_lookup", SKU);
+        s.payment_intent_id = Some("pi_permanent".into());
+        assert_eq!(reconcile_sessions(&state, &[s.clone()]).await.held, 1);
+        let reason = async || {
+            let hold = db::open_hold(&state.db, &s.id).await.unwrap();
+            hold.map(|h| h.reason)
+        };
+        assert_eq!(reason().await.as_deref(), Some("lookup_failed"));
+
+        s.payment_intent_id = Some("pi_refunded".into());
+        assert_eq!(reconcile_sessions(&state, &[s.clone()]).await.held, 1);
+        assert_eq!(reason().await.as_deref(), Some("refund:ch_refunded"));
+
+        let mut s = paid_session("cs_failed_then_read", SKU);
+        s.payment_intent_id = Some("pi_permanent".into());
+        reconcile_sessions(&state, &[s.clone()]).await;
+        s.payment_intent_id = Some("pi_clean".into());
+        assert_eq!(reconcile_sessions(&state, &[s.clone()]).await.fulfilled, 1);
+        assert!(db::open_hold(&state.db, &s.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn reconcile_stops_on_a_refused_key() {
+        let mut state = stubbed_state().await;
+        state.lookups.charge = charge_lookup;
+        let sold = paid_session("cs_before_refusal", SKU);
+        let mut refused = paid_session("cs_at_refusal", SKU);
+        refused.payment_intent_id = Some("pi_key_refused".into());
+        let after = paid_session("cs_after_refusal", SKU);
+        let mut t = reconcile_sessions(&state, &[sold, refused, after]).await;
+        assert_eq!((t.fulfilled, t.errors, t.refused), (1, 1, true));
+        reconcile_charges(&state, &["ch_any".into()], &mut t).await;
+        assert_eq!(t.reversals, 0);
+        assert!(db::list_holds(&state.db, true).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -481,7 +675,7 @@ pub(crate) mod tests {
         assert_eq!(err.to_string(), "no open hold for cs_nohold");
 
         let mut s = paid_session("cs_unpaid", SKU);
-        s.metadata.clear();
+        s.metadata.remove("sku");
         fulfill::fulfill_paid_session(&state, &s).await.unwrap();
         s.paid = false;
         let err = release_paid(&state, &s).await.unwrap_err();
@@ -570,38 +764,33 @@ pub(crate) mod tests {
         assert_eq!(err.to_string(), "no open hold for charge:ch_x");
     }
 
+    /// Neither a reload of the success page nor a refund wakes a dismissed sale.
     #[tokio::test]
-    async fn session_hold_is_dismissed_and_a_new_failure_reopens_it() {
-        let state = test_state().await;
+    async fn a_dismissed_sale_stays_dismissed() {
+        let mut state = with_mail(test_state().await, &TestMailer::default());
+        state.lookups.charge = charge_lookup;
         let mut s = paid_session("cs_dismiss", SKU);
         s.amount_total = Some(1);
         fulfill::fulfill_paid_session(&state, &s).await.unwrap();
         let msg = dismiss_hold(&state.db, "cs_dismiss").await.unwrap();
         assert_eq!(msg, "hold cs_dismiss closed without a licence");
-        assert!(db::get_by_session(&state.db, "cs_dismiss")
-            .await
-            .unwrap()
-            .is_none());
+        let mailed = notices(&state).await;
 
+        s.amount_total = Some(49900);
         assert!(matches!(
             fulfill::fulfill_paid_session(&state, &s).await.unwrap(),
             FulfillOutcome::Held
         ));
-        assert!(db::open_hold(&state.db, "cs_dismiss")
+        stub_charge(&s, [charge_info("ch_dismissed", 49900, &[])]);
+        events::charge_reversed(&state, "ch_dismissed")
+            .await
+            .unwrap();
+        assert!(db::open_hold(&state.db, &s.id).await.unwrap().is_none());
+        assert!(db::get_by_session(&state.db, &s.id)
             .await
             .unwrap()
             .is_none());
-        assert_eq!(db::list_holds(&state.db, true).await.unwrap().len(), 1);
-
-        s.amount_total = Some(2);
-        fulfill::fulfill_paid_session(&state, &s).await.unwrap();
-        let hold = db::open_hold(&state.db, "cs_dismiss")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(hold.reason, "mismatch:amount 2 is below 49900");
-        dismiss_hold(&state.db, "cs_dismiss").await.unwrap();
-        assert_eq!(db::list_holds(&state.db, true).await.unwrap().len(), 1);
+        assert_eq!(notices(&state).await, mailed);
     }
 
     #[tokio::test]

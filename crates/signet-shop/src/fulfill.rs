@@ -2,7 +2,7 @@ use std::fmt;
 
 use anyhow::Result;
 use chrono::Utc;
-use stripe_edge::{check_paid, Expect, Mismatch, SessionInfo};
+use stripe_edge::{check_paid, ChargeInfo, Expect, Mismatch, SessionInfo};
 
 use crate::catalog::{Sku, TaxMode};
 use crate::db::{self, StoredLicense};
@@ -33,6 +33,9 @@ impl FulfillOutcome {
     }
 }
 
+/// Prefix of the hold reasons a later reconcile tries again.
+const LOOKUP_FAILED: &str = "lookup_failed";
+
 /// Why a paid session is held instead of fulfilled. Displays as the stored
 /// `holds.reason`, which never carries the session id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +57,7 @@ impl fmt::Display for HoldReason {
             Self::Mismatch(m) => write!(f, "mismatch:{m}"),
             Self::NoSigningKey => f.write_str("no_signing_key"),
             Self::IssueFailed => f.write_str("issue_failed"),
-            Self::LookupFailed => f.write_str("lookup_failed"),
+            Self::LookupFailed => f.write_str(LOOKUP_FAILED),
         }
     }
 }
@@ -69,22 +72,47 @@ pub enum Payment {
     Unknown,
 }
 
-/// Reads the session's charge. Only a retryable Stripe failure is an `Err`.
+/// Whether the session carries this shop's tag. An untagged one is never fulfilled.
+pub fn is_ours(session: &SessionInfo) -> bool {
+    session
+        .metadata
+        .get("service")
+        .is_some_and(|s| s == crate::STRIPE_SERVICE)
+}
+
+/// A Stripe failure that asking again will not change. A refused key is not one: it comes back
+/// with the permission.
+pub fn is_final(e: &stripe_edge::Error) -> bool {
+    !e.retryable() && !e.key_refused()
+}
+
+/// Whether the failure is Stripe's and may pass.
+pub fn may_recover(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<stripe_edge::Error>()
+        .is_some_and(|e| !is_final(e))
+}
+
+/// Why the sale behind a charge must not stand: fully refunded, or held by a dispute. `None` also
+/// after a dispute was won and for an inquiry, which moves no money.
+pub fn reversal(c: &ChargeInfo) -> Option<String> {
+    if c.refunded || (c.amount > 0 && c.amount_refunded >= c.amount) {
+        return Some(format!("refund:{}", c.id));
+    }
+    (c.amount_disputed() > 0).then(|| format!("dispute:{}", c.id))
+}
+
+/// Reads the session's charge. A Stripe failure that may pass is an `Err`.
 pub async fn check_payment(state: &AppState, session: &SessionInfo) -> Result<Payment> {
     let Some(pi) = session.payment_intent_id.as_deref() else {
         return Ok(Payment::Clear);
     };
     match (state.lookups.charge_for_intent)(state, pi).await {
-        Ok(Some(c)) if c.refunded || c.amount_refunded >= c.amount => {
-            Ok(Payment::Reversed(format!("refund:{}", c.id)))
-        }
-        Ok(Some(c)) if c.disputed => Ok(Payment::Reversed(format!("dispute:charge:{}", c.id))),
-        Ok(Some(_)) => Ok(Payment::Clear),
+        Ok(Some(c)) => Ok(reversal(&c).map_or(Payment::Clear, Payment::Reversed)),
         Ok(None) => {
             tracing::error!("payment intent has no charge");
             Ok(Payment::Unknown)
         }
-        Err(e) if !e.retryable() => {
+        Err(e) if is_final(&e) => {
             tracing::error!("charge lookup failed: {e}");
             Ok(Payment::Unknown)
         }
@@ -98,13 +126,16 @@ pub async fn fulfill(state: &AppState, session_id: &str) -> Result<Option<Fulfil
     if let Some(existing) = db::get_by_session(&state.db, session_id).await? {
         return Ok(Some(FulfillOutcome::stored(existing, false)));
     }
-    if db::open_hold(&state.db, session_id).await?.is_some() {
+    if db::open_hold(&state.db, session_id).await?.is_some()
+        || db::is_dismissed(&state.db, session_id).await?
+    {
         return Ok(Some(FulfillOutcome::Held));
     }
     let Some(info) = (state.lookups.session)(state, session_id).await? else {
         return Ok(None);
     };
-    if !info.belongs_to(crate::STRIPE_SERVICE) {
+    if !is_ours(&info) {
+        tracing::info!("a session without this shop's tag is not fulfilled");
         return Ok(None);
     }
     fulfill_paid_session(state, &info).await.map(Some)
@@ -120,7 +151,11 @@ pub async fn fulfill_paid_session(
     if let Some(existing) = db::get_by_session(&state.db, &session.id).await? {
         return Ok(FulfillOutcome::stored(existing, false));
     }
-    if db::open_hold(&state.db, &session.id).await?.is_some() {
+    let hold = db::open_hold(&state.db, &session.id).await?;
+    // A lookup that failed for good may work once the key or the object is fixed.
+    if hold.is_some_and(|h| !h.reason.starts_with(LOOKUP_FAILED))
+        || db::is_dismissed(&state.db, &session.id).await?
+    {
         return Ok(FulfillOutcome::Held);
     }
     let prepared = match check_payment(state, session).await? {
@@ -128,7 +163,7 @@ pub async fn fulfill_paid_session(
         Payment::Unknown => Err(HoldReason::LookupFailed),
         Payment::Reversed(reason) => {
             if db::insert_hold(&state.db, &session.id, &reason, None).await? {
-                tracing::warn!(%reason, "paid session held");
+                tracing::error!(%reason, "paid session held");
             }
             return Ok(FulfillOutcome::Held);
         }
@@ -143,7 +178,7 @@ pub async fn fulfill_paid_session(
             let reason = reason.to_string();
             let notify = outbox::hold_row(state, &session.id, &reason);
             if db::insert_hold(&state.db, &session.id, &reason, notify).await? {
-                tracing::warn!(%reason, "paid session held");
+                tracing::error!(%reason, "paid session held");
             }
             Ok(FulfillOutcome::Held)
         }
@@ -160,8 +195,12 @@ pub fn prepare(
     let sku_id = session.metadata.get("sku").ok_or(HoldReason::MissingSku)?;
     let sku: &Sku = state.catalog.by_id(sku_id).ok_or(HoldReason::UnknownSku)?;
     if !bypass_checks {
+        let sold_at = session
+            .metadata
+            .get("amount_cents")
+            .and_then(|a| a.parse().ok());
         let expect = Expect {
-            min_amount: sku.amount_cents,
+            min_amount: sold_at.unwrap_or(sku.amount_cents),
             currency: &sku.currency,
             livemode: state.stripe.livemode(),
         };
@@ -274,6 +313,11 @@ term = "365d"
 
     pub(crate) const WEBHOOK_SECRET: &str = "whsec_test";
 
+    /// A client that never reaches Stripe.
+    pub(crate) fn offline(key: &str) -> stripe_edge::Stripe {
+        stripe_edge::Stripe::new_at(key, crate::STRIPE_SERVICE, "http://127.0.0.1:9/").unwrap()
+    }
+
     pub(crate) async fn test_state() -> AppState {
         state_with(test_catalog(), "content".into()).await
     }
@@ -304,7 +348,7 @@ term = "365d"
         AppState {
             cfg: std::sync::Arc::new(cfg),
             catalog: std::sync::Arc::new(catalog),
-            stripe: stripe_edge::Stripe::offline("signet", false),
+            stripe: offline("sk_test_offline"),
             signing: std::sync::Arc::new(signing),
             db: crate::db::connect("sqlite::memory:").await.unwrap(),
             mail: None,
@@ -337,25 +381,26 @@ term = "365d"
             session: |_, id| {
                 let found = match id {
                     "cs_test_permanent" => Err(permanent()),
+                    "cs_test_refused" => Err(refused()),
                     _ => Ok(SESSIONS.lock().unwrap().get(id).cloned()),
                 };
                 Box::pin(async move { found })
             },
             charge: |_, _| Box::pin(async { Err(permanent()) }),
             charge_for_intent: |_, pi| {
-                let charge = |refunded, disputed| ChargeInfo {
-                    id: format!("ch_{}", pi.trim_start_matches("pi_")),
-                    payment_intent_id: Some(pi.into()),
-                    amount: 49900,
-                    amount_refunded: if refunded { 49900 } else { 0 },
-                    currency: "eur".into(),
-                    refunded,
-                    disputed,
+                let charge = |refunded, disputed: bool| {
+                    let open = [("du_1", stripe_edge::DisputeState::Open)];
+                    charge_info(
+                        &format!("ch_{}", pi.trim_start_matches("pi_")),
+                        if refunded { 49900 } else { 0 },
+                        if disputed { &open } else { &[] },
+                    )
                 };
                 let found = match pi {
                     "pi_refunded" => Ok(Some(charge(true, false))),
                     "pi_disputed" => Ok(Some(charge(false, true))),
                     "pi_permanent" => Err(permanent()),
+                    "pi_key_refused" => Err(refused()),
                     "pi_transient" => Err(stripe_edge::Error::Transient("status 503".into())),
                     "pi_missing" => Ok(None),
                     _ => Ok(Some(charge(false, false))),
@@ -363,6 +408,37 @@ term = "365d"
                 Box::pin(async move { found })
             },
         }
+    }
+
+    /// A 499 EUR charge on `pi_1`, with disputes over all of it.
+    pub(crate) fn charge_info(
+        id: &str,
+        amount_refunded: i64,
+        disputes: &[(&str, stripe_edge::DisputeState)],
+    ) -> ChargeInfo {
+        ChargeInfo {
+            id: id.into(),
+            payment_intent_id: Some("pi_1".into()),
+            customer_id: None,
+            service: Some(crate::STRIPE_SERVICE.into()),
+            amount: 49900,
+            amount_refunded,
+            currency: "eur".into(),
+            refunded: amount_refunded == 49900,
+            disputed: !disputes.is_empty(),
+            disputes: disputes
+                .iter()
+                .map(|(id, state)| stripe_edge::DisputeInfo {
+                    id: (*id).into(),
+                    amount: 49900,
+                    state: *state,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn refused() -> stripe_edge::Error {
+        stripe_edge::Error::Permanent("status 403, code none".into())
     }
 
     pub(crate) fn permanent() -> stripe_edge::Error {
@@ -384,7 +460,11 @@ term = "365d"
             paid: true,
             url: None,
             client_reference_id: None,
-            metadata: [("sku".to_string(), sku.to_string())].into(),
+            metadata: [
+                ("sku".to_string(), sku.to_string()),
+                ("service".to_string(), crate::STRIPE_SERVICE.to_string()),
+            ]
+            .into(),
             customer_id: None,
             subscription_id: None,
             payment_intent_id: None,
@@ -393,7 +473,7 @@ term = "365d"
             custom_fields: [("company".to_string(), "Acme GmbH".to_string())].into(),
             amount_total: Some(49900),
             currency: Some("eur".into()),
-            // Matches `Stripe::offline("signet", false)`.
+            // Matches the test state's key.
             livemode: false,
             tax: stripe_edge::TaxDetails::default(),
         }
@@ -409,6 +489,55 @@ term = "365d"
             exemption: None,
         };
         s
+    }
+
+    #[tokio::test]
+    async fn an_untagged_session_is_never_fulfilled() {
+        let state = stubbed_state().await;
+        for (id, tag) in [
+            ("cs_untagged_sale", None),
+            ("cs_foreign_sale", Some("sortello")),
+        ] {
+            let mut s = paid_session(id, "acme-business-annual");
+            s.metadata.remove("service");
+            if let Some(tag) = tag {
+                s.metadata.insert("service".into(), tag.into());
+            }
+            stub_session(&s);
+            assert!(fulfill(&state, id).await.unwrap().is_none());
+            let event = stripe_edge::Event::SessionCompleted {
+                event_id: "evt_1".into(),
+                session_id: id.into(),
+                mode: s.mode,
+                client_reference_id: None,
+            };
+            crate::events::handle(&state, event).await.unwrap();
+            assert!(db::get_by_session(&state.db, id).await.unwrap().is_none());
+            assert!(db::open_hold(&state.db, id).await.unwrap().is_none());
+        }
+    }
+
+    /// The buyer pays what the catalog said at checkout, not what it says today.
+    #[tokio::test]
+    async fn amount_is_checked_against_the_session_metadata() {
+        let state = test_state().await;
+        for (id, sold_at, paid, ready) in [
+            ("cs_sold_cheaper", Some("39900"), 39900, true),
+            ("cs_sold_dearer", Some("59900"), 49900, false),
+            ("cs_sold_unmarked", None, 39900, false),
+        ] {
+            let mut s = paid_session(id, "acme-business-annual");
+            s.amount_total = Some(paid);
+            if let Some(a) = sold_at {
+                s.metadata.insert("amount_cents".into(), a.into());
+            }
+            let outcome = fulfill_paid_session(&state, &s).await.unwrap();
+            assert_eq!(
+                matches!(outcome, FulfillOutcome::Ready { .. }),
+                ready,
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -603,7 +732,7 @@ seller_vat_id = "PT999999990"
         );
 
         let mut state = test_state().await;
-        state.stripe = stripe_edge::Stripe::offline("signet", true);
+        state.stripe = offline("sk_live_offline");
         let s = paid_session("cs_test", "acme-business-annual");
         assert_eq!(
             held_reason(&state, &s).await,
