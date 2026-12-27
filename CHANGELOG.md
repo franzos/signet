@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.4] - 2026-12-27
+
+### Added
+- `resend <session_id>` mails a licence again
+- `holds` lists mails that could not be sent
+
+### Changed
+- Starts without Stripe; failed webhooks are retried by Stripe
+- Webhook endpoint: add `charge.dispute.closed`, `charge.dispute.funds_withdrawn` and `charge.dispute.funds_reinstated`
+- The licence page is not cached and loads no analytics
+
+### Fixed
+- A won dispute reinstates the licence
+- Refunds and disputes with a lost event are found by the daily run
+- Open requests finish on shutdown
+
 ## [0.3.3] - 2026-12-23
 
 ### Added
