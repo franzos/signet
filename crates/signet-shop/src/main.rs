@@ -79,6 +79,8 @@ async fn serve() -> Result<()> {
     tokio::spawn(cli::reconcile_loop(state.clone()));
     let bind_addr = state.cfg.bind_addr.clone();
     let app = routes::router(state);
+    // PID 1 in a container ignores SIGTERM unless it is handled.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("signet-shop listening on {bind_addr}");
     // `into_make_service_with_connect_info::<SocketAddr>()` is required so the
@@ -88,6 +90,13 @@ async fn serve() -> Result<()> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        tracing::info!("signet-shop stopping");
+    })
     .await?;
     Ok(())
 }
